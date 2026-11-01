@@ -32,6 +32,7 @@ public:
   ObLogSelectInto(ObLogPlan &plan)
       : ObLogicalOperator(plan),
         into_type_(T_INTO_OUTFILE),
+        with_header_(false),
         outfile_name_(),
         field_str_(),
         line_str_(),
@@ -166,6 +167,8 @@ public:
   }
   const common::ObIArray<ObRawExpr*> &get_select_exprs() const { return select_exprs_; }
   common::ObIArray<ObRawExpr*> &get_select_exprs() { return select_exprs_; }
+  inline void set_with_header(bool with_header) { with_header_ = with_header; }
+  inline bool get_with_header() const { return with_header_; }
   virtual int est_cost() override;
   virtual int compute_plan_type() override;
   virtual int get_op_exprs(ObIArray<ObRawExpr*> &all_exprs) override;
@@ -174,6 +177,7 @@ public:
   static const int64_t DEFAULT_BUFFER_SIZE = 1*1024*1024;
 private:
   ObItemType into_type_;
+  bool with_header_;
   common::ObObj outfile_name_;
   common::ObObj field_str_;
   common::ObObj line_str_;

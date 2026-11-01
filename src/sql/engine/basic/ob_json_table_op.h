@@ -49,6 +49,7 @@ enum table_type : int8_t {
   OB_JSON_TABLE = 1,
   OB_XML_TABLE = 2,
   OB_UNNEST_TABLE = 3,
+  OB_FILE_TABLE = 4,
 };
 
 typedef enum JtNodeType {
@@ -194,6 +195,7 @@ public:
       is_inited_(false),
       is_evaled_(false),
       root_(nullptr),
+      file_state_(nullptr),
       input_(nullptr),
       j_null_(),
       j_arr_(allocator_),
@@ -210,6 +212,14 @@ public:
   //virtual int inner_get_next_batch(int64_t max_row_cnt) override;
   virtual int inner_close() override;
   virtual void destroy() override;
+
+  // File table ("file as database") scanning.
+  bool is_file_table() const;
+  int open_file_scan();
+  int next_file_row();
+  int rescan_file_scan();
+  int close_file_scan();
+  int file_write_row();
   ObJsonNull* get_js_null() { return &j_null_; }
   ObJsonArray* get_js_array() { return &j_arr_; }
   ObJsonObject* get_js_object() { return &j_obj_; }
@@ -237,6 +247,7 @@ private:
   bool is_evaled_;
   JoinNode* root_;  // mul mode table
   JtScanCtx jt_ctx_;
+  void *file_state_;  // FileScanState*, used by file table scan
 
 public:
   void *input_;   // mul mode table

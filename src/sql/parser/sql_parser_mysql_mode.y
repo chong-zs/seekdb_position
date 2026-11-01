@@ -39,6 +39,23 @@
 %{
 #include "../../../src/sql/parser/sql_parser_mysql_mode_lex.h"
 #include "../../../src/sql/parser/sql_parser_base.h"
+#include <strings.h>
+#include <string.h>
+
+static int ob_is_file_table_function(const char *name, const int len)
+{
+  static const char *const names[] = {"read_csv", "read_json", "read_ndjson", "read_parquet", "glob"};
+  int found = 0;
+  size_t i = 0;
+  if (NULL != name) {
+    for (i = 0; !found && i < sizeof(names) / sizeof(names[0]); ++i) {
+      if ((int)strlen(names[i]) == len && 0 == strncasecmp(name, names[i], (size_t)len)) {
+        found = 1;
+      }
+    }
+  }
+  return found;
+}
 
 #define GEN_EXPLAN_STMT(no_use, explain_stmt, explain_type, display_type, stmt, into_table, set_statement_id) \
   (void)(no_use); \
@@ -384,6 +401,7 @@ END_P SET_VAR DELIMITER
 %type <node> date_unit date_params timestamp_params
 %type <node> drop_table_stmt table_list drop_view_stmt table_or_tables
 %type <node> explain_stmt explainable_stmt format_name kill_stmt create_outline_stmt alter_outline_stmt drop_outline_stmt opt_outline_target
+%type <node> copy_stmt copy_options copy_option copy_option_list copy_format_name
 %type <node> expr_list expr expr_const conf_const simple_expr simple_expr_list expr_or_default bit_expr bool_pri predicate explain_or_desc pl_expr_stmt
 %type <node> column_ref multi_delete_table
 %type <node> case_expr func_expr in_expr sub_query_flag search_expr
@@ -497,7 +515,7 @@ END_P SET_VAR DELIMITER
 %type <node> dynamic_sampling_hint
 %type <node> skip_index_type opt_skip_index_type_list
 %type <node> vec_index_params vec_index_param vec_index_param_value opt_with_vector_index_parameters
-%type <node> json_table_expr unnest_expr mock_jt_on_error_on_empty jt_column_list json_table_column_def
+%type <node> json_table_expr unnest_expr mock_jt_on_error_on_empty jt_column_list json_table_column_def file_table_expr
 %type <node> json_table_ordinality_column_def json_table_exists_column_def json_table_value_column_def json_table_nested_column_def
 %type <node> opt_value_on_empty_or_error_or_mismatch opt_on_mismatch
 %type <node> table_values_clause table_values_clause_with_order_by_and_limit values_row_list row_value
@@ -582,6 +600,7 @@ stmt:
   | drop_table_stmt         { $$ = $1; check_question_mark($$, result); }
   | drop_view_stmt          { $$ = $1; check_question_mark($$, result); }
   | explain_stmt            { $$ = $1; question_mark_issue($$, result); }
+  | copy_stmt               { $$ = $1; question_mark_issue($$, result); }
   | create_outline_stmt     { $$ = $1; question_mark_issue($$, result); }
   | alter_outline_stmt      { $$ = $1; question_mark_issue($$, result); }
   | drop_outline_stmt       { $$ = $1; check_question_mark($$, result); }
@@ -10835,6 +10854,10 @@ tbl_name
 {
   $$ = $1;
 }
+| file_table_expr
+{
+  $$ = $1;
+}
 | '(' table_references ')'
 {
   $$ = $2;
@@ -12256,6 +12279,62 @@ $$ = NULL;
  *	explain grammar
  *
  *****************************************************************************/
+copy_stmt:
+COPY '(' select_stmt ')' TO STRING_VALUE copy_options
+{
+  malloc_non_terminal_node($$, result->malloc_pool_, T_COPY_TO, 3, $3, $6, $7);
+}
+;
+
+copy_options:
+{
+  $$ = NULL;
+}
+| '(' copy_option_list ')'
+{
+  merge_nodes($$, result, T_EXTERNAL_FILE_FORMAT, $2);
+}
+;
+
+copy_option_list:
+copy_option
+{
+  $$ = $1;
+}
+| copy_option_list opt_comma copy_option
+{
+  (void)($2);
+  malloc_non_terminal_node($$, result->malloc_pool_, T_LINK_NODE, 2, $1, $3);
+}
+;
+
+copy_option:
+FORMAT copy_format_name
+{
+  malloc_non_terminal_node($$, result->malloc_pool_, T_EXTERNAL_FILE_FORMAT_TYPE, 1, $2);
+}
+| NAME_OB STRING_VALUE
+{
+  /* NULLSTR 'X' */
+  (void)($1);
+  ParseNode *expr_list_node = NULL;
+  merge_nodes(expr_list_node, result, T_EXPR_LIST, $2);
+  malloc_non_terminal_node($$, result->malloc_pool_, T_NULL_IF_EXETERNAL, 1, expr_list_node);
+  dup_expr_string($$, result, @2.first_column, @2.last_column);
+}
+| NAME_OB
+{
+  /* HEADER */
+  (void)($1);
+  malloc_terminal_node($$, result->malloc_pool_, T_COPY_HEADER);
+}
+;
+
+copy_format_name:
+NAME_OB { $$ = $1; }
+| STRING_VALUE { $$ = $1; }
+;
+
 explain_stmt:
 explain_or_desc relation_factor opt_desc_column_option
 {
@@ -12265,7 +12344,14 @@ explain_or_desc relation_factor opt_desc_column_option
   malloc_non_terminal_node($$, result->malloc_pool_, T_SHOW_COLUMNS, 4, $$, $2, NULL, $3);
 }
 
-| explain_or_desc explainable_stmt { GEN_EXPLAN_STMT($1, $$, 0, 0, $2, NULL, NULL);}
+| explain_or_desc explainable_stmt {
+    if (NULL != $1) {
+      /* DESCRIBE/DESC <select>: emit a column-metadata description instead of a plan. */
+      GEN_EXPLAN_STMT($1, $$, 0, T_DESCRIBE_SELECT, $2, NULL, NULL);
+    } else {
+      GEN_EXPLAN_STMT($1, $$, 0, 0, $2, NULL, NULL);
+    }
+  }
 | explain_or_desc PRETTY explainable_stmt { GEN_EXPLAN_STMT($1, $$, 0, T_PRETTY, $3, NULL, NULL);}
 | explain_or_desc PRETTY_COLOR explainable_stmt { GEN_EXPLAN_STMT($1, $$, 0, T_PRETTY_COLOR, $3, NULL, NULL);}
 
@@ -12306,8 +12392,8 @@ explain_or_desc relation_factor opt_desc_column_option
 
 explain_or_desc:
 EXPLAIN {$$ = NULL;}
-| DESCRIBE {$$ = NULL;}
-| DESC  {$$ = NULL;}
+| DESCRIBE { malloc_terminal_node($$, result->malloc_pool_, T_INT); $$->value_ = 1; }
+| DESC  { malloc_terminal_node($$, result->malloc_pool_, T_INT); $$->value_ = 1; }
 ;
 
 explainable_stmt:
@@ -16650,6 +16736,53 @@ JSON_TABLE '(' simple_expr ',' literal mock_jt_on_error_on_empty COLUMNS '(' jt_
   malloc_non_terminal_node($$, result->malloc_pool_, T_JSON_TABLE_EXPRESSION, 5, $3, $5, $6, params, NULL);
   if (result->pl_parse_info_.is_pl_parse_ && !result->pl_parse_info_.is_pl_parse_expr_) {
     result->pl_parse_info_.is_forbid_pl_fp_ = true;
+  }
+}
+;
+
+/*===========================================================
+*
+*  FILE TABLE FUNCTIONS (read_csv / read_json / read_parquet / glob)
+*============================================================*/
+
+file_table_expr:
+NAME_OB '(' expr_list ')' relation_name
+{
+  if (!ob_is_file_table_function($1->str_value_, ((int32_t)($1->str_len_)))) {
+    yyerror(&@1, result, "unsupported file table function");
+    YYERROR;
+  } else {
+    malloc_non_terminal_node($$, result->malloc_pool_, T_FILE_TABLE_EXPRESSION, 3, $1, $3, $5);
+    $$->is_tree_not_param_ = 1;
+    if (result->pl_parse_info_.is_pl_parse_ && !result->pl_parse_info_.is_pl_parse_expr_) {
+      result->pl_parse_info_.is_forbid_pl_fp_ = true;
+    }
+  }
+}
+| NAME_OB '(' expr_list ')' AS relation_name
+{
+  if (!ob_is_file_table_function($1->str_value_, ((int32_t)($1->str_len_)))) {
+    yyerror(&@1, result, "unsupported file table function");
+    YYERROR;
+  } else {
+    malloc_non_terminal_node($$, result->malloc_pool_, T_FILE_TABLE_EXPRESSION, 3, $1, $3, $6);
+    $$->is_tree_not_param_ = 1;
+    if (result->pl_parse_info_.is_pl_parse_ && !result->pl_parse_info_.is_pl_parse_expr_) {
+      result->pl_parse_info_.is_forbid_pl_fp_ = true;
+    }
+  }
+}
+| NAME_OB '(' expr_list ')'
+{
+  if (!ob_is_file_table_function($1->str_value_, ((int32_t)($1->str_len_)))) {
+    yyerror(&@1, result, "unsupported file table function");
+    YYERROR;
+  } else {
+    malloc_non_terminal_node($$, result->malloc_pool_, T_FILE_TABLE_EXPRESSION, 3, $1, $3, NULL);
+    $$->is_tree_not_param_ = 1;
+    if (result->pl_parse_info_.is_pl_parse_ && !result->pl_parse_info_.is_pl_parse_expr_) {
+      result->pl_parse_info_.is_forbid_pl_fp_ = true;
+    }
   }
 }
 ;

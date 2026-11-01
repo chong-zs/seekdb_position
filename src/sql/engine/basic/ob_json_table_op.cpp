@@ -21,12 +21,40 @@
 #include "sql/engine/expr/ob_expr_json_query.h"
 #include "common/xml/ob_binary_aggregate.h"
 #include "sql/engine/expr/ob_array_expr_utils.h"
+#include "sql/engine/basic/file_scan/ob_csv_file_reader.h"
+#include "sql/engine/basic/file_scan/ob_jsonl_file_reader.h"
+#include "sql/engine/basic/file_scan/ob_parquet_file_reader.h"
+#include "common/timezone/ob_time_convert.h"
+
+#include <string>
+#include <vector>
+#include <glob.h>
 
 namespace oceanbase
 {
 using namespace common;
 namespace sql
 {
+
+// Execution-time state for scanning a local CSV/JSONL/Parquet file.  The
+// reader keeps the file open and yields one record at a time, so a full scan
+// stays O(buffer) in memory instead of materializing the whole file.
+struct FileScanState
+{
+  enum Format { FORMAT_CSV = 0, FORMAT_JSONL = 1, FORMAT_PARQUET = 2, FORMAT_GLOB = 3 };
+  FileScanState() : format_(FORMAT_CSV), opened_(false), glob_pos_(0) {}
+  int format_;
+  bool opened_;
+  std::vector<std::string> glob_files_;
+  size_t glob_pos_;
+  file_scan::FileSchema schema_;
+  file_scan::CsvFileReader csv_;
+  file_scan::JsonlFileReader jsonl_;
+  file_scan::ParquetFileReader parquet_;
+  std::vector<file_scan::CsvField> csv_fields_;
+  std::vector<file_scan::FileScalar> row_;
+  std::string errmsg_;
+};
 
 /* json value  mismatch type { MISSING : 0, EXTRA : 1, TYPE : 2, EMPTY : 3} */
 const static int32_t JSN_VALUE_TYPE_MISSING_DATA    = 0;
@@ -326,7 +354,8 @@ OB_DEF_SERIALIZE(ObJsonTableSpec)
     OB_UNIS_ENCODE(info);
   }
   if (OB_FAIL(ret)) {
-  } else if (table_type_ == MulModeTableType::OB_UNNEST_TABLE_TYPE) {
+  } else if (table_type_ == MulModeTableType::OB_UNNEST_TABLE_TYPE
+             || table_type_ == MulModeTableType::OB_FILE_TABLE_TYPE) {
     OB_UNIS_ENCODE(table_type_);
     int32_t value_exprs_count = value_exprs_.count() - 1;
     OB_UNIS_ENCODE(value_exprs_count);
@@ -354,7 +383,8 @@ OB_DEF_SERIALIZE_SIZE(ObJsonTableSpec)
     const ObJtColInfo& info = *cols_def_.at(i);
     OB_UNIS_ADD_LEN(info);
   }
-  if (table_type_ == MulModeTableType::OB_UNNEST_TABLE_TYPE) {
+  if (table_type_ == MulModeTableType::OB_UNNEST_TABLE_TYPE
+      || table_type_ == MulModeTableType::OB_FILE_TABLE_TYPE) {
     OB_UNIS_ADD_LEN(table_type_);
     int32_t value_exprs_count = value_exprs_.count() - 1;
     OB_UNIS_ADD_LEN(value_exprs_count);
@@ -395,12 +425,14 @@ OB_DEF_DESERIALIZE(ObJsonTableSpec)
       if (OB_FAIL(cols_def_.push_back(col_info))) {
       } else if (col_info->col_type_ == COL_TYPE_UNNEST) {
         table_type_flag = OB_UNNEST_TABLE;
+      } else if (col_info->col_type_ == COL_TYPE_FILE) {
+        table_type_flag = OB_FILE_TABLE;
       }
     }
   }
 
   if (OB_FAIL(ret)) {
-  } else if (table_type_flag == OB_UNNEST_TABLE) {
+  } else if (table_type_flag == OB_UNNEST_TABLE || table_type_flag == OB_FILE_TABLE) {
     OB_UNIS_DECODE(table_type_);
     int32_t value_exprs_count = 0;
     OB_UNIS_DECODE(value_exprs_count);
@@ -584,7 +616,9 @@ int ObJsonTableOp::generate_column_trees(JtColTreeNode*& root)
 int ObJsonTableOp::inner_open()
 {
   INIT_SUCC(ret);
-  if (OB_FAIL(init())) {
+  if (MY_SPEC.table_type_ == MulModeTableType::OB_FILE_TABLE_TYPE) {
+    OZ (open_file_scan());
+  } else if (OB_FAIL(init())) {
   } else if (MY_SPEC.value_exprs_.empty()) {
     ret = OB_ERR_UNEXPECTED;
   } else if (OB_FAIL(root_->open(&jt_ctx_))) {
@@ -598,12 +632,18 @@ int ObJsonTableOp::inner_open()
 int ObJsonTableOp::inner_rescan()
 {
   int ret = OB_SUCCESS;
-  if (OB_FAIL(ObOperator::inner_rescan())) {
+  if (MY_SPEC.table_type_ == MulModeTableType::OB_FILE_TABLE_TYPE) {
+    if (OB_FAIL(ObOperator::inner_rescan())) {
+    } else if (OB_FAIL(rescan_file_scan())) {
+    }
   } else {
-    jt_ctx_.row_alloc_.reuse();
-  }
-  if (OB_FAIL(ret)) {
-  } else if (OB_FAIL(reset_variable())) {
+    if (OB_FAIL(ObOperator::inner_rescan())) {
+    } else {
+      jt_ctx_.row_alloc_.reuse();
+    }
+    if (OB_FAIL(ret)) {
+    } else if (OB_FAIL(reset_variable())) {
+    }
   }
   return ret;
 }
@@ -685,6 +725,10 @@ int ObJsonTableOp::init()
 int ObJsonTableOp::inner_close()
 {
   INIT_SUCC(ret);
+  if (MY_SPEC.table_type_ == MulModeTableType::OB_FILE_TABLE_TYPE) {
+    if (OB_FAIL(close_file_scan())) {
+    }
+  }
   if (OB_NOT_NULL(root_)) {
     if (OB_FAIL(root_->reset(&jt_ctx_))) {
     }
@@ -696,6 +740,372 @@ int ObJsonTableOp::inner_close()
   jt_ctx_.row_alloc_.clear();
   if (OB_NOT_NULL(jt_ctx_.table_func_) && OB_NOT_NULL(jt_ctx_.op_exec_alloc_)) {
     jt_ctx_.op_exec_alloc_->free(jt_ctx_.table_func_);
+  }
+  return ret;
+}
+
+bool ObJsonTableOp::is_file_table() const
+{
+  return MY_SPEC.table_type_ == MulModeTableType::OB_FILE_TABLE_TYPE;
+}
+
+// Convert a raw CSV field into a typed scalar guided by the inferred column type.
+static void csv_field_to_scalar(const file_scan::CsvField &field,
+                                file_scan::FileColumnType col_type,
+                                file_scan::FileScalar &scalar)
+{
+  scalar = file_scan::FileScalar();
+  if (field.value_.empty()) {
+    scalar.is_null_ = true;
+    scalar.type_ = file_scan::FILE_TYPE_NULL;
+    return;
+  }
+  scalar.is_null_ = false;
+  switch (col_type) {
+    case file_scan::FILE_TYPE_BIGINT: {
+      int64_t v = 0;
+      if (file_scan::parse_bigint(field.value_, v)) {
+        scalar.type_ = file_scan::FILE_TYPE_BIGINT;
+        scalar.int_value_ = v;
+      } else {
+        scalar.type_ = file_scan::FILE_TYPE_VARCHAR;
+        scalar.str_value_ = field.value_;
+      }
+      break;
+    }
+    case file_scan::FILE_TYPE_DOUBLE: {
+      double v = 0;
+      if (file_scan::parse_double(field.value_, v)) {
+        scalar.type_ = file_scan::FILE_TYPE_DOUBLE;
+        scalar.double_value_ = v;
+      } else {
+        scalar.type_ = file_scan::FILE_TYPE_VARCHAR;
+        scalar.str_value_ = field.value_;
+      }
+      break;
+    }
+    case file_scan::FILE_TYPE_BOOLEAN: {
+      bool v = false;
+      if (file_scan::parse_boolean(field.value_, v)) {
+        scalar.type_ = file_scan::FILE_TYPE_BOOLEAN;
+        scalar.bool_value_ = v;
+      } else {
+        scalar.type_ = file_scan::FILE_TYPE_VARCHAR;
+        scalar.str_value_ = field.value_;
+      }
+      break;
+    }
+    case file_scan::FILE_TYPE_DATE:
+      scalar.type_ = file_scan::FILE_TYPE_DATE;
+      scalar.str_value_ = field.value_;
+      break;
+    case file_scan::FILE_TYPE_DATETIME:
+      scalar.type_ = file_scan::FILE_TYPE_DATETIME;
+      scalar.str_value_ = field.value_;
+      break;
+    default:
+      scalar.type_ = file_scan::FILE_TYPE_VARCHAR;
+      scalar.str_value_ = field.value_;
+      break;
+  }
+}
+
+int ObJsonTableOp::open_file_scan()
+{
+  int ret = OB_SUCCESS;
+  const ObJsonTableSpec &spec = MY_SPEC;
+  ObDatum *datum = NULL;
+  ObString path;
+  ObString format;
+  FileScanState *st = NULL;
+  if (OB_ISNULL(allocator_)) {
+    ret = OB_NOT_INIT;
+  } else if (spec.value_exprs_.count() < 1) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("file table is missing its path expression", K(ret));
+  } else if (OB_FAIL(spec.value_exprs_.at(0)->eval(eval_ctx_, datum))) {
+  } else if (OB_ISNULL(datum)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else {
+    path = datum->get_string();
+    if (spec.value_exprs_.count() > 1) {
+      datum = NULL;
+      if (OB_FAIL(spec.value_exprs_.at(1)->eval(eval_ctx_, datum))) {
+      } else if (OB_NOT_NULL(datum)) {
+        format = datum->get_string();
+      }
+    }
+  }
+  if (OB_SUCC(ret)) {
+    void *buf = allocator_->alloc(sizeof(FileScanState));
+    if (OB_ISNULL(buf)) {
+      ret = OB_ALLOCATE_MEMORY_FAILED;
+    } else {
+      st = new (buf) FileScanState();
+      file_state_ = st;
+      if (format.empty() || 0 == format.case_compare("csv")) {
+        st->format_ = FileScanState::FORMAT_CSV;
+      } else if (0 == format.case_compare("jsonl") || 0 == format.case_compare("json")) {
+        st->format_ = FileScanState::FORMAT_JSONL;
+      } else if (0 == format.case_compare("parquet")) {
+        st->format_ = FileScanState::FORMAT_PARQUET;
+      } else {
+        st->format_ = FileScanState::FORMAT_GLOB;
+      }
+    }
+  }
+  if (OB_SUCC(ret)) {
+    std::string spath;
+    spath.assign(path.ptr(), path.length());
+    int rc = 0;
+    if (FileScanState::FORMAT_CSV == st->format_) {
+      if (0 != (rc = st->csv_.open(spath, st->errmsg_))) {
+      } else if (0 != (rc = st->csv_.infer_schema(st->schema_, st->errmsg_))) {
+      } else if (0 != (rc = st->csv_.rescan(st->errmsg_))) {
+      }
+    } else if (FileScanState::FORMAT_JSONL == st->format_) {
+      if (0 != (rc = st->jsonl_.open(spath, st->errmsg_))) {
+      } else if (0 != (rc = st->jsonl_.infer_schema(st->schema_, st->errmsg_))) {
+      } else if (0 != (rc = st->jsonl_.rescan(st->errmsg_))) {
+      }
+    } else if (FileScanState::FORMAT_PARQUET == st->format_) {
+      if (0 != (rc = st->parquet_.open(spath, st->errmsg_))) {
+      } else if (0 != (rc = st->parquet_.infer_schema(st->schema_, st->errmsg_))) {
+      } else if (0 != (rc = st->parquet_.rescan(st->errmsg_))) {
+      }
+    } else {
+      const ObSQLSessionInfo *session = get_exec_ctx().get_my_session();
+      ObString secure_file_priv;
+      if (OB_NOT_NULL(session) && OB_FAIL(session->get_secure_file_priv(secure_file_priv))) {
+      } else {
+        std::string secure_root;
+        if (OB_NOT_NULL(session) && !session->is_inner()) {
+          secure_root.assign(secure_file_priv.ptr(), secure_file_priv.length());
+        }
+        glob_t glob_result;
+        MEMSET(&glob_result, 0, sizeof(glob_result));
+        int grc = ::glob(spath.c_str(), 0, NULL, &glob_result);
+        if (0 == grc) {
+          for (size_t k = 0; k < glob_result.gl_pathc && OB_SUCC(ret); ++k) {
+            std::string canonical;
+            if (0 != file_scan::canonicalize_path(glob_result.gl_pathv[k], canonical)) {
+              continue;
+            } else if (!secure_root.empty() && !file_scan::path_within_root(canonical, secure_root)) {
+              continue;
+            }
+            st->glob_files_.push_back(canonical);
+          }
+        } else if (GLOB_NOMATCH != grc) {
+          rc = -1;
+          st->errmsg_ = "glob failed";
+        }
+        ::globfree(&glob_result);
+      }
+      file_scan::FileColumn fc;
+      fc.name_ = "file";
+      fc.type_ = file_scan::FILE_TYPE_VARCHAR;
+      fc.nullable_ = false;
+      st->schema_.columns_.push_back(fc);
+    }
+    if (OB_SUCC(ret) && 0 != rc) {
+      ret = OB_INVALID_DATA;
+      LOG_WARN("failed to open file for scan", K(ret), K(st->errmsg_.c_str()));
+    }
+  }
+  if (OB_SUCC(ret)) {
+    st->opened_ = true;
+  }
+  return ret;
+}
+
+int ObJsonTableOp::next_file_row()
+{
+  int ret = OB_SUCCESS;
+  FileScanState *st = static_cast<FileScanState *>(file_state_);
+  if (OB_ISNULL(st) || !st->opened_) {
+    ret = OB_NOT_INIT;
+    LOG_WARN("file scan is not opened", K(ret));
+  } else {
+    int rc = 0;
+    st->row_.clear();
+    st->csv_fields_.clear();
+    if (FileScanState::FORMAT_GLOB == st->format_) {
+      if (st->glob_pos_ < st->glob_files_.size()) {
+        st->row_.resize(1);
+        st->row_[0] = file_scan::FileScalar();
+        st->row_[0].is_null_ = false;
+        st->row_[0].type_ = file_scan::FILE_TYPE_VARCHAR;
+        st->row_[0].str_value_ = st->glob_files_[st->glob_pos_++];
+        rc = 1;
+      } else {
+        rc = 0;
+      }
+    } else if (FileScanState::FORMAT_CSV == st->format_) {
+      rc = st->csv_.next_row(st->csv_fields_, st->errmsg_);
+      if (1 == rc) {
+        st->row_.resize(st->csv_fields_.size());
+        for (size_t i = 0; i < st->csv_fields_.size(); ++i) {
+          file_scan::FileColumnType ct = (i < st->schema_.columns_.size())
+                                             ? st->schema_.columns_[i].type_
+                                             : file_scan::FILE_TYPE_VARCHAR;
+          csv_field_to_scalar(st->csv_fields_[i], ct, st->row_[i]);
+        }
+      }
+    } else if (FileScanState::FORMAT_JSONL == st->format_) {
+      rc = st->jsonl_.next_row(st->row_, st->errmsg_);
+    } else if (FileScanState::FORMAT_PARQUET == st->format_) {
+      rc = st->parquet_.next_row(st->row_, st->errmsg_);
+    } else {
+      rc = 0;
+    }
+    if (OB_UNLIKELY(rc < 0)) {
+      ret = OB_INVALID_DATA;
+      LOG_WARN("file scan failed to read next row", K(ret), K(st->errmsg_.c_str()));
+    } else if (0 == rc) {
+      ret = OB_ITER_END;
+    } else if (OB_FAIL(file_write_row())) {
+    }
+  }
+  return ret;
+}
+
+int ObJsonTableOp::file_write_row()
+{
+  int ret = OB_SUCCESS;
+  const ObJsonTableSpec &spec = MY_SPEC;
+  FileScanState *st = static_cast<FileScanState *>(file_state_);
+  const ObSQLSessionInfo *session = get_exec_ctx().get_my_session();
+  if (OB_ISNULL(st) || OB_ISNULL(session)) {
+    ret = OB_NOT_INIT;
+  } else {
+    ObTimeConvertCtx cvrt_ctx(session->get_timezone_info(), false);
+    for (int64_t i = 0; OB_SUCC(ret) && i < spec.cols_def_.count(); ++i) {
+      ObJtColInfo *col = spec.cols_def_.at(i);
+      if (OB_ISNULL(col)) {
+        ret = OB_ERR_UNEXPECTED;
+        break;
+      }
+      if (col->output_column_idx_ < 0
+          || col->output_column_idx_ >= spec.column_exprs_.count()) {
+        // column is not referenced by the query, skip
+        continue;
+      }
+      std::string col_name(col->col_name_.ptr(), col->col_name_.length());
+      int64_t pos = st->schema_.column_index(col_name);
+      ObExpr *col_expr = spec.column_exprs_.at(col->output_column_idx_);
+      ObDatum &datum = col_expr->locate_datum_for_write(eval_ctx_);
+      col_expr->get_eval_info(eval_ctx_).evaluated_ = true;
+      if (pos < 0 || pos >= static_cast<int64_t>(st->row_.size())
+          || st->row_.at(pos).is_null_) {
+        datum.set_null();
+        continue;
+      }
+      const file_scan::FileScalar &scalar = st->row_.at(pos);
+      ObObjType obj_type = col->data_type_.get_obj_type();
+      switch (obj_type) {
+        case ObIntType:
+          if (file_scan::FILE_TYPE_DOUBLE == scalar.type_) {
+            datum.set_int(static_cast<int64_t>(scalar.double_value_));
+          } else {
+            datum.set_int(scalar.int_value_);
+          }
+          break;
+        case ObDoubleType:
+          if (file_scan::FILE_TYPE_BIGINT == scalar.type_) {
+            datum.set_double(static_cast<double>(scalar.int_value_));
+          } else {
+            datum.set_double(scalar.double_value_);
+          }
+          break;
+        case ObTinyIntType:
+          if (file_scan::FILE_TYPE_BIGINT == scalar.type_) {
+            datum.set_bool(0 != scalar.int_value_);
+          } else if (file_scan::FILE_TYPE_DOUBLE == scalar.type_) {
+            datum.set_bool(0.0 != scalar.double_value_);
+          } else {
+            datum.set_bool(scalar.bool_value_);
+          }
+          break;
+        case ObDateType: {
+          int32_t date_val = 0;
+          ObString str(static_cast<int32_t>(scalar.str_value_.size()), scalar.str_value_.data());
+          if (OB_FAIL(ObTimeConverter::str_to_date(str, date_val))) {
+            datum.set_null();
+          } else {
+            datum.set_date(date_val);
+          }
+          break;
+        }
+        case ObDateTimeType: {
+          int64_t datetime_val = 0;
+          ObString str(static_cast<int32_t>(scalar.str_value_.size()), scalar.str_value_.data());
+          if (OB_FAIL(ObTimeConverter::str_to_datetime(str, cvrt_ctx, datetime_val))) {
+            datum.set_null();
+          } else {
+            datum.set_datetime(datetime_val);
+          }
+          break;
+        }
+        case ObVarcharType: {
+          ObString str(static_cast<int32_t>(scalar.str_value_.size()), scalar.str_value_.data());
+          datum.set_string(str);
+          break;
+        }
+        default:
+          datum.set_null();
+          break;
+      }
+      if (OB_FAIL(ret)) {
+      }
+    }
+  }
+  return ret;
+}
+
+int ObJsonTableOp::rescan_file_scan()
+{
+  int ret = OB_SUCCESS;
+  FileScanState *st = static_cast<FileScanState *>(file_state_);
+  if (OB_ISNULL(st) || !st->opened_) {
+    ret = OB_NOT_INIT;
+  } else {
+    st->row_.clear();
+    st->csv_fields_.clear();
+    int rc = 0;
+    if (FileScanState::FORMAT_GLOB == st->format_) {
+      st->glob_pos_ = 0;
+    } else if (FileScanState::FORMAT_CSV == st->format_) {
+      rc = st->csv_.rescan(st->errmsg_);
+    } else if (FileScanState::FORMAT_JSONL == st->format_) {
+      rc = st->jsonl_.rescan(st->errmsg_);
+    } else if (FileScanState::FORMAT_PARQUET == st->format_) {
+      rc = st->parquet_.rescan(st->errmsg_);
+    }
+    if (0 != rc) {
+      ret = OB_INVALID_DATA;
+      LOG_WARN("failed to rescan file", K(ret), K(st->errmsg_.c_str()));
+    }
+  }
+  return ret;
+}
+
+int ObJsonTableOp::close_file_scan()
+{
+  int ret = OB_SUCCESS;
+  FileScanState *st = static_cast<FileScanState *>(file_state_);
+  if (OB_NOT_NULL(st)) {
+    if (FileScanState::FORMAT_CSV == st->format_) {
+      st->csv_.close();
+    } else if (FileScanState::FORMAT_JSONL == st->format_) {
+      st->jsonl_.close();
+    } else if (FileScanState::FORMAT_PARQUET == st->format_) {
+      st->parquet_.close();
+    }
+    st->~FileScanState();
+    if (OB_NOT_NULL(allocator_)) {
+      allocator_->free(st);
+    }
+    file_state_ = NULL;
   }
   return ret;
 }
@@ -1402,7 +1812,9 @@ int ObJsonTableOp::inner_get_next_row()
 {
   INIT_SUCC(ret);
   bool is_root_null = false;
-  if (!(jt_ctx_.is_json_table_func()
+  if (MY_SPEC.table_type_ == MulModeTableType::OB_FILE_TABLE_TYPE) {
+    ret = next_file_row();
+  } else if (!(jt_ctx_.is_json_table_func()
         || jt_ctx_.is_unnest_table_func())) {
     ret = OB_ERR_UNEXPECTED;
   } else if (is_evaled_) {

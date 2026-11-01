@@ -5460,6 +5460,7 @@ int ObStaticEngineCG::generate_spec(ObLogSelectInto &op, ObSelectIntoSpec &spec,
   } else if (OB_FAIL(spec.external_properties_.store_str(op.get_external_properties()))) {
   } else if (OB_FAIL(spec.user_vars_.init(op.get_user_vars().count()))) {
   } else if (OB_FAIL(spec.select_exprs_.init(op.get_select_exprs().count()))) {
+  } else if (OB_FAIL(spec.column_names_.init(op.get_select_exprs().count()))) {
   } else {
     ObString var;
     for (int64_t i = 0; OB_SUCC(ret) && i < op.get_user_vars().count(); ++i) {
@@ -5475,6 +5476,18 @@ int ObStaticEngineCG::generate_spec(ObLogSelectInto &op, ObSelectIntoSpec &spec,
         ret = OB_ERR_UNEXPECTED;
       } else if (OB_FAIL(generate_rt_expr(*select_expr, rt_expr))) {
       } else if (OB_FAIL(spec.select_exprs_.push_back(rt_expr))) {
+      } else {
+        ObString col_name = select_expr->get_expr_name();
+        ObString name_copy;
+        if (col_name.empty() && select_expr->is_column_ref_expr()) {
+          col_name = static_cast<const ObColumnRefRawExpr *>(select_expr)->get_column_name();
+        }
+        if (col_name.empty()) {
+          col_name = ObString::make_string("column");
+        }
+        if (OB_FAIL(ob_write_string(alloc, col_name, name_copy))) {
+        } else if (OB_FAIL(spec.column_names_.push_back(name_copy))) {
+        }
       }
     }
     if (OB_SUCC(ret)) {
@@ -5486,6 +5499,7 @@ int ObStaticEngineCG::generate_spec(ObLogSelectInto &op, ObSelectIntoSpec &spec,
       spec.cs_type_ = op.get_cs_type();
       spec.parallel_ = op.get_parallel();
       spec.is_overwrite_ = op.get_is_overwrite();
+      spec.with_header_ = op.get_with_header();
       spec.plan_->need_drive_dml_query_ = true;
     }
   }

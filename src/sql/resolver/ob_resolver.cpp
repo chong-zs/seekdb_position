@@ -16,6 +16,9 @@
 
 #define USING_LOG_PREFIX SQL_RESV
 #include "sql/resolver/ob_resolver.h"
+#include "sql/parser/ob_parser.h"
+#include "sql/resolver/cmd/ob_load_data_stmt.h"
+#include "lib/string/ob_sql_string.h"
 #include "lib/utility/ob_smart_call.h"
 #include "lib/stat/ob_diagnostic_info_guard.h"
 #include "sql/resolver/cmd/ob_alter_system_resolver.h"
@@ -133,6 +136,245 @@ int ObResolver::select_stmt_resolver_func(ObResolverParams &params, const ParseN
     if (OB_FAIL(SMART_CALL(stmt_resolver.resolve(parse_tree)))) {
     }
     stmt = stmt_resolver.get_basic_stmt();
+  }
+  return ret;
+}
+
+static void ob_file_obj_type_to_desc_name(ObObjType type, const char *&name)
+{
+  switch (type) {
+    case ObIntType: name = "BIGINT"; break;
+    case ObDoubleType: name = "DOUBLE"; break;
+    case ObTinyIntType: name = "BOOLEAN"; break;
+    case ObDateType: name = "DATE"; break;
+    case ObDateTimeType: name = "DATETIME"; break;
+    case ObVarcharType:
+    default: name = "VARCHAR"; break;
+  }
+}
+
+static int ob_append_desc_quoted(ObSqlString &sql, const ObString &value)
+{
+  int ret = OB_SUCCESS;
+  if (OB_FAIL(sql.append("'"))) {
+  } else {
+    for (int64_t i = 0; OB_SUCC(ret) && i < value.length(); ++i) {
+      const char c = value.ptr()[i];
+      if ('\'' == c) {
+        ret = sql.append("''");
+      } else {
+        ret = sql.append(&c, 1);
+      }
+    }
+    if (OB_SUCC(ret)) {
+      ret = sql.append("'");
+    }
+  }
+  return ret;
+}
+
+// DESCRIBE/DESC <select>: materialize the inferred column metadata of the file
+// table referenced by the select into an ordinary result-producing SELECT.
+static int ob_resolve_describe_select(ObResolverParams &params,
+                                      const ParseNode &explain_node,
+                                      ObStmt *&stmt)
+{
+  int ret = OB_SUCCESS;
+  stmt = NULL;
+  const ParseNode *child = (5 == explain_node.num_child_) ? explain_node.children_[4] : NULL;
+  ObStmt *child_stmt = NULL;
+  const ObJsonTableDef *file_def = NULL;
+  if (OB_ISNULL(child) || OB_ISNULL(params.allocator_) || OB_ISNULL(params.session_info_)) {
+    ret = OB_NOT_INIT;
+    LOG_WARN("invalid describe context", K(ret));
+  } else {
+    ObResolver sub(params);
+    if (OB_FAIL(sub.resolve(ObResolver::IS_NOT_PREPARED_STMT, *child, child_stmt))) {
+    } else if (OB_ISNULL(child_stmt) || !child_stmt->is_select_stmt()) {
+      ret = OB_NOT_SUPPORTED;
+      LOG_USER_ERROR(OB_NOT_SUPPORTED, "DESCRIBE expects a SELECT statement");
+    } else {
+      ObSelectStmt *select_stmt = static_cast<ObSelectStmt *>(child_stmt);
+      for (int64_t i = 0; OB_SUCC(ret) && i < select_stmt->get_table_size(); ++i) {
+        TableItem *item = select_stmt->get_table_item(i);
+        if (OB_ISNULL(item)) {
+          ret = OB_ERR_UNEXPECTED;
+        } else if (item->is_json_table() && OB_NOT_NULL(item->json_table_def_)
+                   && MulModeTableType::OB_FILE_TABLE_TYPE == item->json_table_def_->table_type_) {
+          file_def = item->json_table_def_;
+        }
+      }
+      if (OB_SUCC(ret) && OB_ISNULL(file_def)) {
+        ret = OB_NOT_SUPPORTED;
+        LOG_USER_ERROR(OB_NOT_SUPPORTED, "DESCRIBE is only supported for file tables");
+      }
+    }
+  }
+  ObSqlString sql;
+  if (OB_SUCC(ret)) {
+    for (int64_t i = 0; OB_SUCC(ret) && i < file_def->all_cols_.count(); ++i) {
+      const ObJtColBaseInfo *col = file_def->all_cols_.at(i);
+      const char *type_name = "VARCHAR";
+      if (OB_ISNULL(col)) {
+        ret = OB_ERR_UNEXPECTED;
+      } else {
+        ob_file_obj_type_to_desc_name(col->data_type_.get_obj_type(), type_name);
+        if (0 == i) {
+          ret = sql.append("select ");
+        } else {
+          ret = sql.append(" union all select ");
+        }
+        if (OB_SUCC(ret)) {
+          if (OB_FAIL(ob_append_desc_quoted(sql, col->col_name_))) {
+          } else if (OB_FAIL(sql.append_fmt(" as column_name,'%s' as column_type,'%s' as `null`,"
+                                            "'NULL' as `key`,'NULL' as `default`,'NULL' as `extra`",
+                                            type_name, (0 != col->value_) ? "YES" : "NO"))) {
+          }
+        }
+      }
+    }
+  }
+  if (OB_SUCC(ret)) {
+    ObParser parser(*params.allocator_,
+                    params.session_info_->get_sql_mode(),
+                    params.session_info_->get_charsets4parser());
+    ParseResult parse_result;
+    if (OB_FAIL(parser.parse(sql.string(), parse_result))) {
+    } else if (OB_ISNULL(parse_result.result_tree_)
+               || parse_result.result_tree_->num_child_ < 1
+               || OB_ISNULL(parse_result.result_tree_->children_[0])) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("failed to parse describe select", K(ret), K(sql.string()));
+    } else {
+      ObResolver sub2(params);
+      if (OB_FAIL(sub2.resolve(ObResolver::IS_NOT_PREPARED_STMT,
+                               *parse_result.result_tree_->children_[0], stmt))) {
+      }
+    }
+  }
+  return ret;
+}
+
+// COPY (query) TO 'path' (FORMAT csv, HEADER, NULLSTR 'X'): route the query
+// through the existing SELECT ... INTO OUTFILE machinery.
+static int ob_resolve_copy_to(ObResolverParams &params,
+                              const ParseNode &copy_node,
+                              ObStmt *&stmt)
+{
+  int ret = OB_SUCCESS;
+  stmt = NULL;
+  const ParseNode *select_node = NULL;
+  const ParseNode *path_node = NULL;
+  const ParseNode *format_node = NULL;
+  ObStmt *child_stmt = NULL;
+  ObSelectStmt *select_stmt = NULL;
+  ObSelectIntoItem *into_item = NULL;
+  if (3 != copy_node.num_child_) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("unexpected COPY node", K(ret), K(copy_node.num_child_));
+  } else if (OB_ISNULL(select_node = copy_node.children_[0])
+             || OB_ISNULL(path_node = copy_node.children_[1])
+             || OB_ISNULL(params.allocator_)
+             || OB_ISNULL(params.session_info_)) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("invalid COPY argument", K(ret), KP(select_node), KP(path_node),
+             KP(params.allocator_), KP(params.session_info_));
+  } else {
+    format_node = copy_node.children_[2];
+    ObResolver sub(params);
+    if (OB_FAIL(sub.resolve(ObResolver::IS_NOT_PREPARED_STMT, *select_node, child_stmt))) {
+      LOG_WARN("failed to resolve COPY source select", K(ret));
+    } else if (OB_ISNULL(child_stmt) || !child_stmt->is_select_stmt()) {
+      ret = OB_NOT_SUPPORTED;
+      LOG_USER_ERROR(OB_NOT_SUPPORTED, "COPY expects a SELECT statement");
+    } else {
+      select_stmt = static_cast<ObSelectStmt *>(child_stmt);
+    }
+  }
+  void *item_buf = NULL;
+  if (OB_SUCC(ret)) {
+    if (OB_ISNULL(item_buf = params.allocator_->alloc(sizeof(ObSelectIntoItem)))) {
+      ret = OB_ALLOCATE_MEMORY_FAILED;
+      LOG_WARN("failed to alloc select into item", K(ret));
+    } else {
+      into_item = new (item_buf) ObSelectIntoItem();
+      into_item->into_type_ = T_INTO_OUTFILE;
+      into_item->with_header_ = true;
+    }
+  }
+  if (OB_SUCC(ret)) {
+    if (T_VARCHAR == path_node->type_ && OB_NOT_NULL(path_node->str_value_)) {
+      ObString path(path_node->str_len_, path_node->str_value_);
+      into_item->outfile_name_.set_varchar(path);
+      into_item->outfile_name_.set_collation_type(
+          params.session_info_->get_local_collation_connection());
+    } else if (T_QUESTIONMARK == path_node->type_) {
+      into_item->outfile_name_.set_unknown(path_node->value_);
+    } else {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("invalid COPY target path", K(ret), K(path_node->type_));
+    }
+  }
+  ObExternalFileFormat external_format;
+  bool has_format_type = false;
+  if (OB_SUCC(ret)) {
+    // First pass: resolve the concrete format type.
+    if (OB_NOT_NULL(format_node)) {
+      for (int64_t i = 0; OB_SUCC(ret) && i < format_node->num_child_; ++i) {
+        const ParseNode *option_node = format_node->children_[i];
+        if (OB_ISNULL(option_node)) {
+          ret = OB_ERR_UNEXPECTED;
+        } else if (T_EXTERNAL_FILE_FORMAT_TYPE == option_node->type_) {
+          if (OB_FAIL(ObResolverUtils::resolve_file_format(option_node, external_format, params))) {
+            LOG_WARN("failed to resolve COPY format type", K(ret));
+          } else {
+            has_format_type = true;
+          }
+        }
+      }
+    }
+    if (OB_SUCC(ret) && !has_format_type) {
+      external_format.format_type_ = ObExternalFileFormat::CSV_FORMAT;
+    }
+    if (OB_SUCC(ret) && ObExternalFileFormat::CSV_FORMAT != external_format.format_type_) {
+      ret = OB_NOT_SUPPORTED;
+      LOG_USER_ERROR(OB_NOT_SUPPORTED, "COPY supports csv format only");
+    }
+    if (OB_SUCC(ret)) {
+      ObCollationType cs_type = ObCharset::get_system_collation();
+      if (OB_FAIL(external_format.csv_format_.init_format(ObDataInFileStruct(), 0, cs_type))) {
+        LOG_WARN("failed to init csv format", K(ret));
+      } else {
+        // COPY ... (FORMAT csv) uses comma separated values like DuckDB.
+        external_format.csv_format_.field_term_str_.assign_ptr(",", 1);
+      }
+    }
+    // Second pass: resolve the remaining csv options (nullstr/header...).
+    if (OB_SUCC(ret) && OB_NOT_NULL(format_node)) {
+      for (int64_t i = 0; OB_SUCC(ret) && i < format_node->num_child_; ++i) {
+        const ParseNode *option_node = format_node->children_[i];
+        if (OB_ISNULL(option_node)) {
+          ret = OB_ERR_UNEXPECTED;
+        } else if (T_EXTERNAL_FILE_FORMAT_TYPE == option_node->type_) {
+        } else if (T_NULL_IF_EXETERNAL == option_node->type_) {
+          if (OB_FAIL(ObResolverUtils::resolve_file_format(option_node, external_format, params))) {
+            LOG_WARN("failed to resolve COPY nullstr", K(ret));
+          }
+        } else if (T_COPY_HEADER == option_node->type_) {
+          // HEADER is implied for file-backed COPY output
+        }
+      }
+    }
+    if (OB_SUCC(ret)) {
+      if (OB_FAIL(external_format.to_string_with_alloc(into_item->external_properties_,
+                                                       *params.allocator_, true))) {
+        LOG_WARN("failed to serialize external format", K(ret));
+      }
+    }
+  }
+  if (OB_SUCC(ret)) {
+    select_stmt->set_select_into(into_item);
+    stmt = select_stmt;
   }
   return ret;
 }
@@ -472,8 +714,18 @@ int ObResolver::resolve(IsPrepared if_prepared, const ParseNode &parse_tree, ObS
         REGISTER_STMT_RESOLVER(Revoke);
         break;
       }
+      case T_COPY_TO: {
+        ret = ob_resolve_copy_to(params_, *real_parse_tree, stmt);
+        break;
+      }
       case T_EXPLAIN: {
-        REGISTER_STMT_RESOLVER(Explain);
+        if (5 == real_parse_tree->num_child_
+            && OB_NOT_NULL(real_parse_tree->children_[1])
+            && T_DESCRIBE_SELECT == real_parse_tree->children_[1]->type_) {
+          ret = ob_resolve_describe_select(params_, *real_parse_tree, stmt);
+        } else {
+          REGISTER_STMT_RESOLVER(Explain);
+        }
         break;
       }
       case T_ALTER_SYSTEM_SET: {
