@@ -1875,6 +1875,10 @@ int ObDDLResolver::resolve_column_definition(ObColumnSchemaV2 &column,
       }
     }
   }
+  const bool is_ai_column = (AI_COLUMN_DEFINITION_NUM_CHILD == node->num_child_);
+  if (OB_SUCC(ret) && is_ai_column) {
+    column.add_column_flag(AI_RESULT_COLUMN_FLAG);
+  }
   if (OB_SUCC(ret) && GEN_COLUMN_DEFINITION_NUM_CHILD == node->num_child_) {
     ParseNode *expr_node = NULL;
     if (OB_ISNULL(expr_node = node->children_[3])) {
@@ -1910,7 +1914,7 @@ int ObDDLResolver::resolve_column_definition(ObColumnSchemaV2 &column,
     }
   }
   if (OB_SUCC(ret)) {
-    ParseNode *attrs_node = node->children_[2];
+    ParseNode *attrs_node = node->children_[is_ai_column ? 3 : 2];
     if (attrs_node != NULL) {
       if (column.is_generated_column()) {
         if (OB_FAIL(resolve_generated_column_attribute(column, attrs_node, resolve_stat))) {
@@ -1930,13 +1934,16 @@ int ObDDLResolver::resolve_column_definition(ObColumnSchemaV2 &column,
       if (OB_UNLIKELY(GEN_COLUMN_DEFINITION_NUM_CHILD == node->num_child_)) {
         // generated column with pos_column
         pos_node = node->children_[5];
+      } else if (is_ai_column) {
+        // ai column with pos_column
+        pos_node = node->children_[4];
       } else {
         // normal column with pos_column
         pos_node = node->children_[3];
       }
 
       // Handle invisible column
-      ParseNode *attrs_node = node->children_[2];
+      ParseNode *attrs_node = node->children_[is_ai_column ? 3 : 2];
 
       for (int64_t i = 0; attrs_node != NULL && OB_SUCC(ret) && i < attrs_node->num_child_; ++i) {
         ParseNode *attr_node = attrs_node->children_[i];

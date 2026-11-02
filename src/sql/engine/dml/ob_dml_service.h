@@ -27,6 +27,9 @@ namespace oceanbase
 {
 namespace sql
 {
+// Allocate a fresh global AI column request id. Shared by DML triggers and
+// ALTER TABLE ... RETRY AI COLUMN so that stale guards work across both.
+int64_t ob_ai_column_alloc_request_id();
 class ObTableModifyOp;
 class ObDMLService
 {

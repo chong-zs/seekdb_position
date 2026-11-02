@@ -135,6 +135,9 @@ private:
                                      const ObColumnSchemaV2 &ori_column);
   int get_table_schema_all_column_schema(ObIArray<ObColumnSchemaV2 *> &resolved_cols,
                                          ObTableSchema &table_schema);
+  int add_ai_hidden_cols_for_alter(const share::schema::ObColumnSchemaV2 &ai_col,
+                                   ObAlterTableStmt &stmt);
+  int resolve_ai_column_retry(const ParseNode &node);
   int resolve_add_partition(const ParseNode &node,
                             const share::schema::ObTableSchema &orig_table_schema);
   int inner_add_partition(ParseNode *part_elements_node,

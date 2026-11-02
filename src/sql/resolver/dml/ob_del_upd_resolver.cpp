@@ -513,6 +513,9 @@ int ObDelUpdResolver::resolve_additional_assignments(ObIArray<ObTableAssignment>
       LOG_WARN("fail to get table schema", KPC(table_item), K(table_schema));
     } else if (OB_FAIL(table_schema->has_before_update_row_trigger(*schema_guard, trigger_exist))) {
     } else if (OB_FAIL(generate_wrapper_expr_for_assignemnts(assigns.at(i).assignments_, trigger_exist))) {
+    } else if (T_UPDATE_SCOPE == scope
+               && OB_FAIL(add_ai_column_invalidation_assignments(assigns, i, *table_item, *table_schema))) {
+      LOG_WARN("fail to add ai column invalidation assignments", K(ret));
     } else if (OB_FAIL(check_update_vector_col_with_vector_index(table_schema,
                                                                  schema_guard,
                                                                  assigns.at(i).assignments_,
@@ -616,6 +619,111 @@ int ObDelUpdResolver::resolve_additional_assignments(ObIArray<ObTableAssignment>
     } else if (OB_SUCC(ret)) {
       // for UPDATE
       if (OB_FAIL(check_heap_table_update(assigns.at(i)))) {
+      }
+    }
+  }
+  return ret;
+}
+
+static void ob_ai_parse_spec_deps(const ObString &spec, ObString &deps)
+{
+  deps.reset();
+  ObString fields[8];
+  int64_t fcnt = 0;
+  const char *p = spec.ptr();
+  const int64_t slen = spec.length();
+  int64_t start = 0;
+  for (int64_t k = 0; k <= slen && fcnt < 8 && OB_NOT_NULL(p); ++k) {
+    if (k == slen || p[k] == '\n') {
+      fields[fcnt++].assign_ptr(p + start, static_cast<int32_t>(k - start));
+      start = k + 1;
+    }
+  }
+  if (fcnt >= 7) {
+    deps = fields[6];
+  }
+}
+
+int ObDelUpdResolver::add_ai_column_invalidation_assignments(
+    common::ObIArray<ObTableAssignment> &table_assigns,
+    const int64_t table_assign_idx,
+    const TableItem &table_item,
+    const share::schema::ObTableSchema &table_schema)
+{
+  int ret = OB_SUCCESS;
+  ObSEArray<uint64_t, 8> assigned_ids;
+  ObSEArray<uint64_t, 4> pk_ids;
+  if (OB_UNLIKELY(table_assign_idx < 0 || table_assign_idx >= table_assigns.count())) {
+    ret = OB_ERR_UNEXPECTED;
+  } else {
+    const ObTableAssignment &ta = table_assigns.at(table_assign_idx);
+    for (int64_t i = 0; OB_SUCC(ret) && i < ta.assignments_.count(); ++i) {
+      const ObColumnRefRawExpr *ce = ta.assignments_.at(i).column_expr_;
+      if (OB_NOT_NULL(ce) && OB_FAIL(add_var_to_array_no_dup(assigned_ids, ce->get_column_id()))) {
+      }
+    }
+    if (OB_FAIL(ret)) {
+    } else if (OB_FAIL(table_schema.get_rowkey_column_ids(pk_ids))) {
+    } else {
+      ObTableSchema::const_column_iterator it = table_schema.column_begin();
+      ObTableSchema::const_column_iterator it_end = table_schema.column_end();
+      for (; OB_SUCC(ret) && it != it_end; ++it) {
+        const ObColumnSchemaV2 *col = *it;
+        if (OB_ISNULL(col)) {
+          ret = OB_ERR_UNEXPECTED;
+        } else if (0 == (col->get_column_flags() & AI_RESULT_COLUMN_FLAG)) {
+          // not an ai result column
+        } else if (has_exist_in_array(assigned_ids, col->get_column_id())) {
+          // user assigns the result column explicitly, keep it
+        } else {
+          const ObColumnSchemaV2 *spec_col = table_schema.get_column_schema(col->get_column_id() + 3);
+          ObString deps;
+          if (OB_NOT_NULL(spec_col)) {
+            ob_ai_parse_spec_deps(spec_col->get_comment(), deps);
+          }
+          bool touched = false;
+          int64_t dstart = 0;
+          for (int64_t q = 0; !touched && q <= deps.length(); ++q) {
+            if (q == deps.length() || deps.ptr()[q] == ',') {
+              if (q > dstart) {
+                ObString dn(static_cast<int32_t>(q - dstart), deps.ptr() + dstart);
+                const ObColumnSchemaV2 *dc = table_schema.get_column_schema(dn);
+                if (OB_NOT_NULL(dc) && has_exist_in_array(assigned_ids, dc->get_column_id())) {
+                  touched = true;
+                }
+              }
+              dstart = q + 1;
+            }
+          }
+          for (int64_t q = 0; !touched && q < pk_ids.count(); ++q) {
+            if (has_exist_in_array(assigned_ids, pk_ids.at(q))) {
+              touched = true;
+            }
+          }
+          if (OB_SUCC(ret) && touched) {
+            ObAssignment assignment;
+            ObSEArray<ObColumnRefRawExpr *, 1> col_exprs;
+            ColumnItem *col_item = NULL;
+            if (OB_FAIL(add_column_to_stmt(table_item, *col, col_exprs))) {
+            } else if (col_exprs.empty()) {
+              ret = OB_ERR_UNEXPECTED;
+            } else if (OB_ISNULL(col_item = get_stmt()->get_column_item_by_id(
+                       table_item.table_id_, col_exprs.at(0)->get_column_id()))) {
+              ret = OB_ERR_UNEXPECTED;
+            } else {
+              assignment.column_expr_ = col_item->expr_;
+              assignment.is_implicit_ = true;
+              if (OB_FAIL(ObRawExprUtils::build_null_expr(*params_.expr_factory_, assignment.expr_))) {
+              } else if (OB_FAIL(ObRawExprUtils::build_column_conv_expr(*params_.expr_factory_,
+                                                                        *params_.allocator_,
+                                                                        *col_item->get_expr(),
+                                                                        assignment.expr_,
+                                                                        session_info_))) {
+              } else if (OB_FAIL(add_assignment(table_assigns, &table_item, col_item, assignment))) {
+              }
+            }
+          }
+        }
       }
     }
   }

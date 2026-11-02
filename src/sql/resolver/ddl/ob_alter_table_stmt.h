@@ -104,6 +104,10 @@ public:
     alter_table_arg_.lock_session_create_ts_ = create_ts;
   }
   void set_lock_priority();
+  inline void set_ai_column_retry(const bool flag) { is_ai_column_retry_ = flag; }
+  inline bool is_ai_column_retry() const { return is_ai_column_retry_; }
+  inline void set_ai_retry_column_id(const uint64_t column_id) { ai_retry_column_id_ = column_id; }
+  inline uint64_t get_ai_retry_column_id() const { return ai_retry_column_id_; }
 private:
   obcall::ObAlterTableArg alter_table_arg_;
   bool is_comment_table_;
@@ -114,6 +118,8 @@ private:
   obcall::ObAlterTriggerArg tg_arg_;
   uint64_t alter_table_action_count_;
   obcall::ObExchangePartitionArg exchange_partition_arg_;
+  bool is_ai_column_retry_ = false;
+  uint64_t ai_retry_column_id_ = common::OB_INVALID_ID;
 };
 
 inline int ObAlterTableStmt::set_tz_info_wrap(const common::ObTimeZoneInfoWrap &tz_info_wrap)

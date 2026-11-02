@@ -1188,6 +1188,13 @@ public:
   inline virtual share::ObSysVarClassType get_type() const { return share::SYS_VAR_OB_ENABLE_PL_CACHE; }
   inline virtual const common::ObObj &get_global_default_value() const { return share::ObSysVariables::get_default_value(161); }
 };
+class ObSysVarAiColumnStrictRead : public ObBoolSysVar
+{
+public:
+  ObSysVarAiColumnStrictRead() : ObBoolSysVar(NULL, NULL, NULL, NULL, NULL) {}
+  inline virtual share::ObSysVarClassType get_type() const { return share::SYS_VAR_AI_COLUMN_STRICT_READ; }
+  inline virtual const common::ObObj &get_global_default_value() const { return share::ObSysVariables::get_default_value(720); }
+};
 class ObSysVarObDefaultLobInrowThreshold : public ObIntSysVar
 {
 public:

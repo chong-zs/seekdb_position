@@ -899,6 +899,11 @@ int ObTableSqlService::insert_single_column(
       }
     }
   }
+  if (OB_SUCC(ret) && 0 != (new_column_schema.get_column_flags() & AI_RESULT_COLUMN_FLAG)) {
+    if (OB_FAIL(insert_ai_column_metas(sql_client, new_table_schema,
+                                       new_column_schema.get_column_id()))) {
+    }
+  }
   if (OB_SUCC(ret) && record_ddl_operation) {
     ObSchemaOperation opt;
     
@@ -993,6 +998,109 @@ int ObTableSqlService::update_single_column(
   return ret;
 }
 
+int ObTableSqlService::insert_ai_column_metas(
+    ObISQLClient &sql_client, const ObTableSchema &table, const uint64_t only_column_id)
+{
+  int ret = OB_SUCCESS;
+  if (is_inner_table(table.get_table_id())) {
+    // do nothing for inner tables
+  } else {
+    ObTableSchema::const_column_iterator it = table.column_begin();
+    ObTableSchema::const_column_iterator it_end = table.column_end();
+    for (; OB_SUCC(ret) && it != it_end; ++it) {
+      const ObColumnSchemaV2 *col = *it;
+      if (OB_ISNULL(col)) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("column is null", K(ret));
+      } else if (0 == (col->get_column_flags() & AI_RESULT_COLUMN_FLAG)
+                 || (0 != only_column_id && col->get_column_id() != only_column_id)) {
+        // not a target ai result column
+      } else {
+        const ObString &col_name = col->get_column_name_str();
+        const uint64_t result_col_id = col->get_column_id();
+        const uint64_t state_col_id = result_col_id + 1;
+        const uint64_t req_col_id = result_col_id + 2;
+        const uint64_t spec_col_id = result_col_id + 3;
+        const ObColumnSchemaV2 *spec_col = table.get_column_schema(spec_col_id);
+        if (OB_SUCC(ret)) {
+          ObString fields[6];
+          int64_t fcnt = 0;
+          ObString spec_str = (spec_col != NULL) ? spec_col->get_comment() : ObString();
+          const char *p = spec_str.ptr();
+          const int64_t slen = spec_str.length();
+          int64_t start = 0;
+          for (int64_t k = 0; k <= slen && fcnt < 6 && OB_NOT_NULL(p); ++k) {
+            if (k == slen || p[k] == '\n') {
+              fields[fcnt++].assign_ptr(p + start, static_cast<int32_t>(k - start));
+              start = k + 1;
+            }
+          }
+          ObString model_name;
+          ObString sync_mode;
+          ObString normalized;
+          int64_t max_retries = 0;
+          int64_t result_type = 2;
+          auto to_int64 = [](const ObString &s) -> int64_t {
+            int64_t v = 0;
+            int64_t i = 0;
+            bool neg = false;
+            if (i < s.length() && s.ptr()[i] == '-') {
+              neg = true;
+              ++i;
+            }
+            for (; i < s.length() && s.ptr()[i] >= '0' && s.ptr()[i] <= '9'; ++i) {
+              v = v * 10 + (s.ptr()[i] - '0');
+            }
+            return neg ? -v : v;
+          };
+          if (fcnt >= 6) {
+            model_name = fields[0];
+            sync_mode = fields[1];
+            max_retries = to_int64(fields[2]);
+            normalized = fields[4];
+            result_type = to_int64(fields[5]);
+          }
+          ObDMLSqlSplicer dml;
+          if (OB_FAIL(dml.add_pk_column("table_id",
+                  ObSchemaUtils::get_extract_schema_id(table.get_table_id())))
+              || OB_FAIL(dml.add_pk_column("column_id", col->get_column_id()))
+              || OB_FAIL(dml.add_column("column_name", ObHexEscapeSqlStr(col_name)))
+              || OB_FAIL(dml.add_column("state_column_id", state_col_id))
+              || OB_FAIL(dml.add_column("request_column_id", req_col_id))
+              || OB_FAIL(dml.add_column("result_spec_column_id", spec_col_id))
+              || OB_FAIL(dml.add_column("max_retries", max_retries))
+              || OB_FAIL(dml.add_column("sync_mode", ObHexEscapeSqlStr(sync_mode)))
+              || OB_FAIL(dml.add_column("model_name", ObHexEscapeSqlStr(model_name)))
+              || OB_FAIL(dml.add_column("result_type", result_type))
+              || OB_FAIL(dml.add_column("normalized_expr", ObHexEscapeSqlStr(normalized)))
+              || OB_FAIL(dml.add_gmt_create())
+              || OB_FAIL(dml.add_gmt_modified())) {
+          } else {
+            int64_t affected_rows = 0;
+            if (OB_FAIL(exec_insert(sql_client, OB_ALL_AI_COLUMN_TID,
+                                    OB_ALL_AI_COLUMN_TNAME, dml, affected_rows))) {
+              LOG_WARN("fail to insert __all_ai_column", K(ret), K(col_name));
+            }
+          }
+        }
+      }
+    }
+  }
+  return ret;
+}
+
+int ObTableSqlService::insert_ai_column_metas_for_tables(
+    ObISQLClient &sql_client, const ObIArray<ObTableSchema> &tables)
+{
+  int ret = OB_SUCCESS;
+  for (int64_t i = 0; OB_SUCC(ret) && i < tables.count(); ++i) {
+    if (OB_FAIL(insert_ai_column_metas(sql_client, tables.at(i)))) {
+      LOG_WARN("fail to insert ai column metas", K(ret));
+    }
+  }
+  return ret;
+}
+
 int ObTableSqlService::add_columns(ObISQLClient &sql_client,
                                   const ObTableSchema &table)
 {
@@ -1002,6 +1110,10 @@ int ObTableSqlService::add_columns(ObISQLClient &sql_client,
     ret = add_columns_for_core(sql_client, table);
   } else {
     ret = add_columns_for_not_core(sql_client, table);
+  }
+  if (OB_SUCC(ret)) {
+    if (OB_FAIL(insert_ai_column_metas(sql_client, table))) {
+    }
   }
   return ret;
 }
@@ -2151,6 +2263,7 @@ int ObTableSqlService::batch_create_table(ObIArray<ObTableSchema> &tables,
     } else if (FALSE_IT(time_guard.click("insert_all_table"))) {
     } else if (OB_FAIL(batch_add_columns_for_create_table(sql_client, tables))) {
     } else if (FALSE_IT(time_guard.click("insert_all_column"))) {
+    } else if (OB_FAIL(insert_ai_column_metas_for_tables(sql_client, tables))) {
     } else if (OB_FAIL(batch_add_constraints_for_create_table(sql_client, tables))) {
     } else if (FALSE_IT(time_guard.click("insert_all_cst"))) {
     } else if (OB_FAIL(batch_add_table_part_info(sql_client, tables))) {

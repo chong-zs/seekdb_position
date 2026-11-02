@@ -21,6 +21,9 @@
 #include "sql/optimizer/ob_optimizer_util.h"
 #include "sql/resolver/dml/ob_default_value_utils.h"
 #include "share/schema/ob_part_mgr_util.h"
+#include "share/schema/ob_schema_getter_guard.h"
+#include "common/mysqlclient/ob_mysql_proxy.h"
+#include "lib/string/ob_sql_string.h"
 #include "sql/pl/ob_pl_package.h"
 #include "sql/optimizer/ob_opt_est_utils.h"
 #include "sql/rewrite/ob_transform_utils.h"
@@ -8749,6 +8752,122 @@ int ObDMLResolver::get_columns_from_table_item(const TableItem *table_item, ObIA
   } else {
     ret = OB_NOT_SUPPORTED;
     LOG_USER_ERROR(OB_NOT_SUPPORTED, "current table item");
+  }
+  return ret;
+}
+
+static void ob_ai_collect_column_refs(const ParseNode *node, ObIArray<ObString> &names)
+{
+  if (OB_ISNULL(node)) {
+    return;
+  }
+  if (T_COLUMN_REF == node->type_) {
+    const ParseNode *id = nullptr;
+    if (node->num_child_ >= 3 && OB_NOT_NULL(node->children_)
+        && OB_NOT_NULL(node->children_[2])) {
+      id = node->children_[2];
+    }
+    if (OB_NOT_NULL(id) && OB_NOT_NULL(id->str_value_)) {
+      ObString n(static_cast<int32_t>(id->str_len_), id->str_value_);
+      if (OB_SUCCESS != names.push_back(n)) {
+        // ignore OOM here, strict read column collection is best effort
+      }
+    }
+    return;
+  }
+  for (int64_t i = 0; OB_NOT_NULL(node->children_) && i < node->num_child_; ++i) {
+    ob_ai_collect_column_refs(node->children_[i], names);
+  }
+}
+
+int ObDMLResolver::check_ai_column_strict_read(const ParseNode &parse_tree)
+{
+  int ret = OB_SUCCESS;
+  bool strict = false;
+  ObDMLStmt *stmt = get_stmt();
+  if (OB_ISNULL(stmt) || OB_ISNULL(session_info_) || OB_ISNULL(schema_checker_)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_FAIL(session_info_->get_sys_variable(share::SYS_VAR_AI_COLUMN_STRICT_READ, strict))) {
+    // variable is not available, ignore strict read
+    ret = OB_SUCCESS;
+  } else if (!strict || OB_ISNULL(params_.sql_proxy_)) {
+    // do nothing
+  } else {
+    ObSEArray<ObString, 16> col_refs;
+    ob_ai_collect_column_refs(&parse_tree, col_refs);
+    if (col_refs.count() > 0) {
+      ObSEArray<uint64_t, 4> table_ids;
+      FOREACH_CNT_X(it, stmt->get_table_items(), OB_SUCC(ret)) {
+        const TableItem *ti = *it;
+        if (OB_NOT_NULL(ti) && ti->is_basic_table()) {
+          if (OB_FAIL(add_var_to_array_no_dup(table_ids, ti->ref_id_))) {
+          }
+        }
+      }
+      share::schema::ObSchemaGetterGuard *guard = schema_checker_->get_schema_guard();
+      for (int64_t t = 0; OB_SUCC(ret) && t < table_ids.count(); ++t) {
+        const ObTableSchema *ts = nullptr;
+        const ObDatabaseSchema *ds = nullptr;
+        if (OB_FAIL(schema_checker_->get_table_schema(table_ids.at(t), ts)) || OB_ISNULL(ts)) {
+          ret = OB_SUCCESS;
+          continue;
+        } else if (OB_ISNULL(guard)
+                   || OB_FAIL(guard->get_database_schema(ts->get_database_id(), ds))
+                   || OB_ISNULL(ds)) {
+          ret = OB_SUCCESS;
+          continue;
+        } else {
+          for (ObTableSchema::const_column_iterator cit = ts->column_begin();
+               OB_SUCC(ret) && cit != ts->column_end(); ++cit) {
+            const ObColumnSchemaV2 *col = *cit;
+            if (OB_ISNULL(col) || 0 == (col->get_column_flags() & AI_RESULT_COLUMN_FLAG)) {
+              continue;
+            }
+            bool referenced = false;
+            const ObString &cname = col->get_column_name_str();
+            for (int64_t r = 0; !referenced && r < col_refs.count(); ++r) {
+              if (ObCharset::case_insensitive_equal(col_refs.at(r), cname)) {
+                referenced = true;
+              }
+            }
+            if (OB_SUCC(ret) && referenced) {
+              const ObColumnSchemaV2 *state_col = ts->get_column_schema(col->get_column_id() + 1);
+              if (OB_ISNULL(state_col)) {
+                continue;
+              }
+              ObSqlString sql;
+              if (OB_FAIL(sql.assign_fmt("SELECT 1 FROM `%s`.`%s` WHERE `%.*s` IS NULL OR `%.*s` <> 1 LIMIT 1",
+                         ds->get_database_name(), ts->get_table_name(),
+                         state_col->get_column_name_str().length(),
+                         state_col->get_column_name_str().ptr(),
+                         state_col->get_column_name_str().length(),
+                         state_col->get_column_name_str().ptr()))) {
+              } else {
+                SMART_VAR(ObMySQLProxy::MySQLResult, res) {
+                  common::sqlclient::ObMySQLResult *result = nullptr;
+                  if (OB_FAIL(params_.sql_proxy_->read(res, sql.ptr()))) {
+                  } else if (OB_ISNULL(result = res.get_result())) {
+                    ret = OB_ERR_UNEXPECTED;
+                  } else {
+                    int tmp_ret = result->next();
+                    if (OB_ITER_END == tmp_ret) {
+                      // all ready
+                    } else if (OB_FAIL(tmp_ret)) {
+                      ret = tmp_ret;
+                    } else {
+                      ret = OB_AI_COLUMN_UNFINISHED_TASK;
+                      LOG_USER_ERROR(OB_AI_COLUMN_UNFINISHED_TASK,
+                                     static_cast<int64_t>(table_ids.at(t)),
+                                     static_cast<int64_t>(col->get_column_id()));
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   }
   return ret;
 }

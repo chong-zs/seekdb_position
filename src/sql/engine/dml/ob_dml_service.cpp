@@ -16,6 +16,7 @@
 
 #define USING_LOG_PREFIX SQL_ENG
 #include "config_bridge.h"
+#include "lib/string/ob_sql_string.h"
 #include "sql/engine/dml/ob_dml_service.h"
 #include "sql/engine/expr/ob_datum_cast.h"
 #include "share/rc/ob_server_runtime.h"
@@ -41,6 +42,276 @@ using namespace share;
 using namespace transaction;
 namespace sql
 {
+
+static int64_t g_ai_column_request_id = 0;
+
+int64_t ob_ai_column_alloc_request_id()
+{
+  return ATOMIC_AAF(&g_ai_column_request_id, 1);
+}
+
+static int ob_ai_parse_spec(const ObString &spec,
+                            ObString &model,
+                            ObString &normalized,
+                            int64_t &result_type,
+                            ObString &deps)
+{
+  int ret = OB_SUCCESS;
+  ObString fields[8];
+  int64_t fcnt = 0;
+  const char *p = spec.ptr();
+  const int64_t slen = spec.length();
+  int64_t start = 0;
+  for (int64_t k = 0; k <= slen && fcnt < 8 && OB_NOT_NULL(p); ++k) {
+    if (k == slen || p[k] == '\n') {
+      fields[fcnt++].assign_ptr(p + start, static_cast<int32_t>(k - start));
+      start = k + 1;
+    }
+  }
+  if (fcnt >= 6) {
+    model = fields[0];
+    normalized = fields[4];
+    int64_t v = 0;
+    const ObString &ts = fields[5];
+    for (int64_t i = 0; i < ts.length(); ++i) {
+      if (ts.ptr()[i] >= '0' && ts.ptr()[i] <= '9') {
+        v = v * 10 + (ts.ptr()[i] - '0');
+      }
+    }
+    result_type = v;
+    if (fcnt >= 7) {
+      deps = fields[6];
+    }
+  }
+  return ret;
+}
+
+static int ob_ai_sql_escape(ObSqlString &sql, const ObString &s)
+{
+  int ret = OB_SUCCESS;
+  for (int64_t i = 0; OB_SUCC(ret) && i < s.length(); ++i) {
+    const char c = s.ptr()[i];
+    if (c == '\'' || c == '\\') {
+      ret = sql.append_fmt("%c%c", c, c);
+    } else {
+      ret = sql.append_fmt("%c", c);
+    }
+  }
+  return ret;
+}
+
+static int ob_ai_find_col_idx(const UIntFixedArray &column_ids, const uint64_t cid, int64_t &idx)
+{
+  int ret = OB_SUCCESS;
+  idx = -1;
+  for (int64_t i = 0; i < column_ids.count(); ++i) {
+    if (column_ids.at(i) == cid) {
+      idx = i;
+      break;
+    }
+  }
+  if (-1 == idx) {
+    ret = OB_ENTRY_NOT_EXIST;
+  }
+  return ret;
+}
+
+static int ob_ai_column_process_dml(ObTableModifyOp &dml_op,
+                                    const ObDMLBaseCtDef &dml_ctdef,
+                                    const ExprFixedArray &new_row,
+                                    const ExprFixedArray *old_row,
+                                    const ObDmlEventType event)
+{
+  int ret = OB_SUCCESS;
+  ObDASCtx *ai_das_ctx = nullptr;
+  bool ai_saved_fk_cascading = false;
+  ObExecContext &exec_ctx = dml_op.get_exec_ctx();
+  ObSchemaGetterGuard *schema_guard = nullptr;
+  const ObTableSchema *table_schema = nullptr;
+  const uint64_t table_id = dml_ctdef.das_base_ctdef_.index_tid_;
+  const ObSqlCtx *sql_ctx = exec_ctx.get_sql_ctx();
+  if (OB_ISNULL(sql_ctx) || OB_ISNULL(schema_guard = sql_ctx->schema_guard_)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_FAIL(schema_guard->get_table_schema(table_id, table_schema))) {
+  } else if (OB_ISNULL(table_schema)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else {
+    bool has_ai = false;
+    for (ObTableSchema::const_column_iterator it = table_schema->column_begin();
+         !has_ai && it != table_schema->column_end(); ++it) {
+      const ObColumnSchemaV2 *c = *it;
+      if (OB_NOT_NULL(c) && 0 != (c->get_column_flags() & AI_RESULT_COLUMN_FLAG)) {
+        has_ai = true;
+      }
+    }
+    if (!has_ai) {
+      // nothing to do
+    } else {
+      if (OB_ISNULL(dml_op.inner_conn_) && OB_FAIL(dml_op.open_inner_conn())) {
+        LOG_WARN("fail to open inner connection for ai column dml", K(ret));
+      }
+      ai_das_ctx = &(dml_op.get_exec_ctx().get_das_ctx());
+      ai_saved_fk_cascading = ai_das_ctx->is_fk_cascading_;
+      ai_das_ctx->is_fk_cascading_ = true;
+      const int64_t rowkey_cnt = dml_ctdef.das_base_ctdef_.rowkey_cnt_;
+      const ExprFixedArray *pk_row = &new_row;
+      ObSqlString pred;
+      bool pred_ok = (OB_NOT_NULL(pk_row) && rowkey_cnt > 0 && pk_row->count() >= rowkey_cnt);
+      if (pred_ok) {
+        const ObRowkeyInfo &rki = table_schema->get_rowkey_info();
+        for (int64_t i = 0; OB_SUCC(ret) && i < rowkey_cnt && i < rki.get_size(); ++i) {
+          const ObRowkeyColumn *rc = rki.get_column(i);
+          const ObColumnSchemaV2 *pk_col = (OB_NOT_NULL(rc) ?
+              table_schema->get_column_schema(rc->column_id_) : nullptr);
+          ObDatum *datum = nullptr;
+          if (OB_ISNULL(pk_col)) {
+            ret = OB_ERR_UNEXPECTED;
+          } else if (OB_FAIL(pk_row->at(i)->eval(dml_op.get_eval_ctx(), datum))) {
+          } else if (OB_ISNULL(datum)) {
+            ret = OB_ERR_UNEXPECTED;
+          } else {
+            const ObString &cname = pk_col->get_column_name_str();
+            char vbuf[256];
+            int64_t vpos = 0;
+            ObObj obj;
+            if (OB_FAIL(datum->to_obj(obj, pk_row->at(i)->obj_meta_))) {
+            } else if (OB_FAIL(obj.print_sql_literal(vbuf, sizeof(vbuf), vpos))) {
+            } else if (i > 0 && OB_FAIL(pred.append(" and "))) {
+            } else if (OB_FAIL(pred.append_fmt("`%.*s` = ", cname.length(), cname.ptr()))) {
+            } else if (OB_FAIL(pred.append(vbuf, vpos))) {
+            }
+          }
+        }
+      }
+      if (OB_SUCC(ret) && pred_ok && pred.length() > 0) {
+        const int64_t request_id = ATOMIC_AAF(&g_ai_column_request_id, 1);
+        ObSqlString sql;
+        for (ObTableSchema::const_column_iterator it = table_schema->column_begin();
+             OB_SUCC(ret) && it != table_schema->column_end(); ++it) {
+          const ObColumnSchemaV2 *col = *it;
+          if (OB_ISNULL(col)) {
+            ret = OB_ERR_UNEXPECTED;
+          } else if (0 == (col->get_column_flags() & AI_RESULT_COLUMN_FLAG)) {
+            // skip
+          } else if (ObDmlEventType::DE_DELETING == event) {
+            sql.reuse();
+            if (OB_FAIL(sql.append_fmt("DELETE FROM oceanbase.__all_ai_column_task "
+                                       "WHERE table_id = %lu AND column_id = %lu AND rowkey_predicate = '",
+                                       table_id, col->get_column_id()))) {
+            } else if (OB_FAIL(ob_ai_sql_escape(sql, pred.string()))) {
+            } else if (OB_FAIL(sql.append("'"))) {
+            } else if (OB_FAIL(dml_op.begin_nested_session(false))) {
+            } else {
+              if (OB_FAIL(dml_op.execute_write(sql.ptr()))) {
+              }
+              int end_ret = dml_op.end_nested_session();
+              if (OB_SUCCESS != end_ret && OB_SUCC(ret)) {
+                ret = end_ret;
+              }
+            }
+          } else {
+            bool need_process = false;
+            if (ObDmlEventType::DE_INSERTING == event) {
+              need_process = true;
+            } else {
+              // update: check whether dependency columns or primary key changed
+              const ObColumnSchemaV2 *spec_col = table_schema->get_column_schema(col->get_column_id() + 3);
+              ObString deps;
+              if (OB_NOT_NULL(spec_col)) {
+                ObString model;
+                ObString normalized;
+                int64_t rtype = 0;
+                if (OB_FAIL(ob_ai_parse_spec(spec_col->get_comment(), model, normalized, rtype, deps))) {
+                }
+                UNUSED(model);
+                UNUSED(normalized);
+                UNUSED(rtype);
+              }
+              if (OB_SUCC(ret)) {
+                int64_t dstart = 0;
+                for (int64_t q = 0; !need_process && OB_SUCC(ret) && q <= deps.length(); ++q) {
+                  if (q == deps.length() || deps.ptr()[q] == ',') {
+                    if (q > dstart) {
+                      ObString dn(static_cast<int32_t>(q - dstart), deps.ptr() + dstart);
+                      const ObColumnSchemaV2 *dc = table_schema->get_column_schema(dn);
+                      int64_t idx = -1;
+                      if (OB_NOT_NULL(dc)
+                          && OB_SUCCESS == ob_ai_find_col_idx(dml_ctdef.column_ids_, dc->get_column_id(), idx)
+                          && OB_NOT_NULL(old_row) && idx < old_row->count() && idx < new_row.count()) {
+                        ObDatum *od = nullptr;
+                        ObDatum *nd = nullptr;
+                        if (OB_FAIL(old_row->at(idx)->eval(dml_op.get_eval_ctx(), od))) {
+                        } else if (OB_FAIL(new_row.at(idx)->eval(dml_op.get_eval_ctx(), nd))) {
+                        } else if (OB_NOT_NULL(od) && OB_NOT_NULL(nd)
+                                   && !ObDatum::binary_equal(*od, *nd)) {
+                          need_process = true;
+                        }
+                      }
+                    }
+                    dstart = q + 1;
+                  }
+                }
+                // primary key change
+                if (OB_SUCC(ret) && !need_process && OB_NOT_NULL(old_row)) {
+                  for (int64_t i = 0; !need_process && i < rowkey_cnt && i < old_row->count() && i < new_row.count(); ++i) {
+                    ObDatum *od = nullptr;
+                    ObDatum *nd = nullptr;
+                    if (OB_FAIL(old_row->at(i)->eval(dml_op.get_eval_ctx(), od))) {
+                    } else if (OB_FAIL(new_row.at(i)->eval(dml_op.get_eval_ctx(), nd))) {
+                    } else if (OB_NOT_NULL(od) && OB_NOT_NULL(nd)
+                               && !ObDatum::binary_equal(*od, *nd)) {
+                      need_process = true;
+                    }
+                  }
+                }
+              }
+            }
+            if (OB_SUCC(ret) && need_process) {
+              const ObColumnSchemaV2 *spec_col = table_schema->get_column_schema(col->get_column_id() + 3);
+              ObString model;
+              ObString normalized;
+              int64_t rtype = 0;
+              ObString deps;
+              if (OB_NOT_NULL(spec_col)
+                  && OB_FAIL(ob_ai_parse_spec(spec_col->get_comment(), model, normalized, rtype, deps))) {
+              } else if (OB_SUCC(ret)) {
+                const ObString &cname = col->get_column_name_str();
+                sql.reuse();
+                if (OB_FAIL(sql.append_fmt(
+                        "INSERT INTO oceanbase.__all_ai_column_task("
+                        "table_id,column_id,request_id,column_name,rowkey_predicate,eligible_ts,"
+                        "next_retry_ts,state,retry_count,model_name,result_type,normalized_expr,"
+                        "gmt_create,gmt_modified) VALUES(%lu,%lu,%ld,'",
+                        table_id, col->get_column_id(), request_id))) {
+                } else if (OB_FAIL(ob_ai_sql_escape(sql, cname))) {
+                } else if (OB_FAIL(sql.append("','"))) {
+                } else if (OB_FAIL(ob_ai_sql_escape(sql, pred.string()))) {
+                } else if (OB_FAIL(sql.append_fmt("',now(6),now(6),0,0,'"))) {
+                } else if (OB_FAIL(ob_ai_sql_escape(sql, model))) {
+                } else if (OB_FAIL(sql.append_fmt("',%ld,'", rtype))) {
+                } else if (OB_FAIL(ob_ai_sql_escape(sql, normalized))) {
+                } else if (OB_FAIL(sql.append("',now(6),now(6))"))) {
+                } else if (OB_FAIL(dml_op.begin_nested_session(false))) {
+                } else {
+                  if (OB_FAIL(dml_op.execute_write(sql.ptr()))) {
+                  }
+                  int end_ret = dml_op.end_nested_session();
+                  if (OB_SUCCESS != end_ret && OB_SUCC(ret)) {
+                    ret = end_ret;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if (OB_NOT_NULL(ai_das_ctx)) {
+    ai_das_ctx->is_fk_cascading_ = ai_saved_fk_cascading;
+  }
+  return ret;
+}
 
 bool ObDMLService::check_cascaded_reference(const ObExpr *expr, const ObExprPtrIArray &row)
 {
@@ -630,7 +901,11 @@ int ObDMLService::process_insert_row(const ObInsCtDef &ins_ctdef,
                                       dml_op))) {
     } else if (OB_FAIL(check_filter_row(ins_ctdef, dml_op.get_eval_ctx(), is_skipped))) {
     }
-
+    if (OB_SUCC(ret) && !is_skipped
+        && OB_FAIL(ob_ai_column_process_dml(dml_op, ins_ctdef, ins_ctdef.new_row_,
+                                            nullptr, ObDmlEventType::DE_INSERTING))) {
+      LOG_WARN("fail to process ai column on insert", K(ret));
+    }
   }
   return ret;
 }
@@ -732,6 +1007,11 @@ int ObDMLService::process_delete_row(const ObDelCtDef &del_ctdef,
     }
     LOG_DEBUG("process delete row", K(ret), K(is_skipped),
                "old_row", ROWEXPR2STR(dml_op.get_eval_ctx(), del_ctdef.old_row_));
+    if (OB_SUCC(ret) && !is_skipped
+        && OB_FAIL(ob_ai_column_process_dml(dml_op, del_ctdef, del_ctdef.old_row_,
+                                            nullptr, ObDmlEventType::DE_DELETING))) {
+      LOG_WARN("fail to process ai column on delete", K(ret));
+    }
   }
 
   return ret;
@@ -825,6 +1105,13 @@ int ObDMLService::process_update_row(const ObUpdCtDef &upd_ctdef,
   if (OB_FAIL(ret)) {
   } else if (!is_skipped && upd_rtdef.has_table_cycle_) {
     ret = OB_ERR_ROW_IS_REFERENCED;
+  }
+
+  if (OB_SUCC(ret) && !is_skipped && upd_ctdef.is_primary_index_) {
+    if (OB_FAIL(ob_ai_column_process_dml(dml_op, upd_ctdef, upd_ctdef.new_row_,
+                                         &upd_ctdef.old_row_, ObDmlEventType::DE_UPDATING))) {
+      LOG_WARN("fail to process ai column on update", K(ret));
+    }
   }
 
   if (OB_SUCC(ret) && !is_skipped) {

@@ -72,6 +72,10 @@ protected:
 
   int resolve_additional_assignments(common::ObIArray<ObTableAssignment> &table_assigns,
                                      const ObStmtScope scope);
+  int add_ai_column_invalidation_assignments(common::ObIArray<ObTableAssignment> &table_assigns,
+                                             const int64_t table_assign_idx,
+                                             const TableItem &table_item,
+                                             const share::schema::ObTableSchema &table_schema);
   int generate_wrapper_expr_for_assignemnts(common::ObIArray<ObAssignment> &assigns,
                                             bool has_before_trigger);
 

@@ -42,6 +42,9 @@
 
 #include "sql/printer/ob_select_stmt_printer.h"
 #include "share/ob_structured_event_logger.h"
+#include "common/mysqlclient/ob_mysql_proxy.h"
+#include "common/mysqlclient/ob_mysql_transaction.h"
+#include "share/schema/ob_schema_getter_guard.h"
 namespace oceanbase
 {
 using namespace common;
@@ -751,6 +754,362 @@ int ObAlterTableExecutor::alter_table_exchange_partition_rpc(obcall::ObExchangeP
   return ret;
 }
 
+static bool ai_retry_is_ident_char(char c)
+{
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')
+      || (c >= 'A' && c <= 'Z') || c == '_' || c == '$';
+}
+
+int64_t ob_ai_column_alloc_request_id();
+
+static bool ai_retry_word_eq_ci(const char *p, int64_t len, const char *word)
+{
+  const int64_t wl = static_cast<int64_t>(strlen(word));
+  if (len != wl) {
+    return false;
+  }
+  for (int64_t i = 0; i < wl; ++i) {
+    char a = p[i];
+    char b = word[i];
+    if (a >= 'A' && a <= 'Z') { a = static_cast<char>(a - 'A' + 'a'); }
+    if (b >= 'A' && b <= 'Z') { b = static_cast<char>(b - 'A' + 'a'); }
+    if (a != b) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void ai_retry_spec_field(const ObString &spec, const int64_t idx, ObString &out)
+{
+  out.reset();
+  ObString fields[12];
+  int64_t fcnt = 0;
+  const char *p = spec.ptr();
+  const int64_t slen = spec.length();
+  int64_t start = 0;
+  for (int64_t k = 0; k <= slen && fcnt < 12 && OB_NOT_NULL(p); ++k) {
+    if (k == slen || p[k] == '\n') {
+      fields[fcnt++].assign_ptr(p + start, static_cast<int32_t>(k - start));
+      start = k + 1;
+    }
+  }
+  if (idx >= 0 && idx < fcnt) {
+    out = fields[idx];
+  }
+}
+
+static int ai_retry_escape(ObSqlString &sql, const ObString &s)
+{
+  int ret = OB_SUCCESS;
+  for (int64_t i = 0; OB_SUCC(ret) && i < s.length(); ++i) {
+    const char c = s.ptr()[i];
+    if (c == '\'' || c == '\\') {
+      ret = sql.append_fmt("%c%c", c, c);
+    } else {
+      ret = sql.append_fmt("%c", c);
+    }
+  }
+  return ret;
+}
+
+static int ai_retry_extract_where(const ObString &sql_text, ObString &where_text)
+{
+  int ret = OB_SUCCESS;
+  where_text.reset();
+  const char *p = sql_text.ptr();
+  const int64_t len = sql_text.length();
+  bool in_sq = false;
+  bool in_dq = false;
+  bool in_bt = false;
+  int64_t where_begin = -1;
+  for (int64_t i = 0; OB_SUCC(ret) && i < len; ++i) {
+    const char c = p[i];
+    if (in_sq) {
+      if (c == '\\') { ++i; }
+      else if (c == '\'') { in_sq = false; }
+    } else if (in_dq) {
+      if (c == '\\') { ++i; }
+      else if (c == '"') { in_dq = false; }
+    } else if (in_bt) {
+      if (c == '`') { in_bt = false; }
+    } else if (c == '\'') {
+      in_sq = true;
+    } else if (c == '"') {
+      in_dq = true;
+    } else if (c == '`') {
+      in_bt = true;
+    } else if ((c == 'w' || c == 'W') && i + 5 <= len
+               && ai_retry_word_eq_ci(p + i, 5, "where")
+               && (i == 0 || !ai_retry_is_ident_char(p[i - 1]))
+               && (i + 5 >= len || !ai_retry_is_ident_char(p[i + 5]))) {
+      where_begin = i + 5;
+      break;
+    }
+  }
+  if (OB_SUCC(ret) && where_begin >= 0) {
+    int64_t b = where_begin;
+    int64_t e = len;
+    while (b < e && (p[b] == ' ' || p[b] == '\t' || p[b] == '\n' || p[b] == '\r')) { ++b; }
+    while (e > b && (p[e - 1] == ' ' || p[e - 1] == '\t' || p[e - 1] == '\n'
+                     || p[e - 1] == '\r' || p[e - 1] == ';')) { --e; }
+    where_text.assign_ptr(p + b, static_cast<int32_t>(e - b));
+  }
+  return ret;
+}
+
+static int ai_retry_substitute_status(const ObString &in,
+                                      const ObString &state_col,
+                                      ObSqlString &out)
+{
+  int ret = OB_SUCCESS;
+  const char *p = in.ptr();
+  const int64_t len = in.length();
+  bool in_sq = false;
+  bool in_dq = false;
+  bool in_bt = false;
+  int64_t i = 0;
+  while (OB_SUCC(ret) && i < len) {
+    const char c = p[i];
+    if (in_sq) {
+      ret = out.append_fmt("%c", c);
+      if (c == '\\' && i + 1 < len) { ret = out.append_fmt("%c", p[i + 1]); i += 2; continue; }
+      if (c == '\'') { in_sq = false; }
+      ++i;
+      continue;
+    }
+    if (in_dq) {
+      ret = out.append_fmt("%c", c);
+      if (c == '\\' && i + 1 < len) { ret = out.append_fmt("%c", p[i + 1]); i += 2; continue; }
+      if (c == '"') { in_dq = false; }
+      ++i;
+      continue;
+    }
+    if (in_bt) {
+      ret = out.append_fmt("%c", c);
+      if (c == '`') { in_bt = false; }
+      ++i;
+      continue;
+    }
+    if (c == '\'') {
+      in_sq = true;
+      ret = out.append_fmt("%c", c);
+      ++i;
+    } else if (c == '"') {
+      in_dq = true;
+      ret = out.append_fmt("%c", c);
+      ++i;
+    } else if (c == '`') {
+      in_bt = true;
+      ret = out.append_fmt("%c", c);
+      ++i;
+    } else if (ai_retry_is_ident_char(c) && !(c >= '0' && c <= '9')) {
+      int64_t j = i;
+      while (j < len && ai_retry_is_ident_char(p[j])) { ++j; }
+      if (ai_retry_word_eq_ci(p + i, j - i, "status")) {
+        ret = out.append_fmt("(case `%.*s` when 1 then 'READY' when 2 then 'FAILED' else 'PENDING' end)",
+                             state_col.length(), state_col.ptr());
+      } else {
+        ret = out.append_fmt("%.*s", static_cast<int32_t>(j - i), p + i);
+      }
+      i = j;
+    } else {
+      ret = out.append_fmt("%c", c);
+      ++i;
+    }
+  }
+  return ret;
+}
+
+static int ai_column_retry_execute(ObExecContext &ctx, ObAlterTableStmt &stmt)
+{
+  int ret = OB_SUCCESS;
+  ObSQLSessionInfo *my_session = ctx.get_my_session();
+  ObMySQLProxy *proxy = GCTX.sql_proxy_;
+  const uint64_t table_id = stmt.get_alter_table_schema().get_table_id();
+  const uint64_t column_id = stmt.get_ai_retry_column_id();
+  ObSchemaGetterGuard guard;
+  const share::schema::ObTableSchema *ts = NULL;
+  const share::schema::ObDatabaseSchema *ds = NULL;
+  if (OB_ISNULL(my_session) || OB_ISNULL(proxy)
+      || OB_INVALID_ID == table_id || OB_INVALID_ID == column_id) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("ai retry invalid context", K(ret), K(table_id), K(column_id),
+             KP(my_session), KP(proxy));
+  } else if (OB_FAIL(ObMultiVersionSchemaService::get_instance().get_runtime_schema_guard(guard))) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("ai retry get runtime schema guard failed", K(ret));
+  } else if (OB_FAIL(guard.get_table_schema(table_id, ts)) || OB_ISNULL(ts)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("ai retry table schema not found", K(ret), K(table_id));
+  } else if (OB_FAIL(guard.get_database_schema(ts->get_database_id(), ds)) || OB_ISNULL(ds)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("ai retry database schema not found", K(ret), "db_id", ts->get_database_id());
+  } else {
+    const share::schema::ObColumnSchemaV2 *result_col = ts->get_column_schema(column_id);
+    const share::schema::ObColumnSchemaV2 *state_col = ts->get_column_schema(column_id + 1);
+    const share::schema::ObColumnSchemaV2 *req_col = ts->get_column_schema(column_id + 2);
+    const share::schema::ObColumnSchemaV2 *spec_col = ts->get_column_schema(column_id + 3);
+    if (OB_ISNULL(result_col) || OB_ISNULL(state_col) || OB_ISNULL(spec_col)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else {
+      const ObString db_name = ObString::make_string(ds->get_database_name());
+      const ObString tb_name = ObString::make_string(ts->get_table_name());
+      const ObString result_name = result_col->get_column_name_str();
+      const ObString state_name = state_col->get_column_name_str();
+      ObString model_name;
+      ObString normalized;
+      ObString rt;
+      int64_t result_type = 0;
+      ai_retry_spec_field(spec_col->get_comment(), 0, model_name);
+      ai_retry_spec_field(spec_col->get_comment(), 4, normalized);
+      ai_retry_spec_field(spec_col->get_comment(), 5, rt);
+      for (int64_t i = 0; i < rt.length(); ++i) {
+        if (rt.ptr()[i] >= '0' && rt.ptr()[i] <= '9') {
+          result_type = result_type * 10 + (rt.ptr()[i] - '0');
+        }
+      }
+      ObString where_text;
+      ObString cur_sql = my_session->get_current_query_string();
+      if (OB_FAIL(ai_retry_extract_where(cur_sql, where_text))) {
+      } else {
+        ObSqlString spred;
+        if (where_text.empty()) {
+          // no user predicate: retry all rows
+        } else if (OB_FAIL(ai_retry_substitute_status(where_text, state_name, spred))) {
+        }
+        ObSqlString pk_cols;
+        ObSEArray<const share::schema::ObColumnSchemaV2 *, 4> pk_schemas;
+        const ObRowkeyInfo &rki = ts->get_rowkey_info();
+        for (int64_t i = 0; OB_SUCC(ret) && i < rki.get_size(); ++i) {
+          const ObRowkeyColumn *rc = rki.get_column(i);
+          const share::schema::ObColumnSchemaV2 *pc =
+              (OB_NOT_NULL(rc) ? ts->get_column_schema(rc->column_id_) : NULL);
+          if (OB_ISNULL(pc)) {
+            ret = OB_ERR_UNEXPECTED;
+          } else {
+            const ObString &pcn = pc->get_column_name_str();
+            if (i > 0 && OB_FAIL(pk_cols.append(", "))) {
+            } else if (OB_FAIL(pk_cols.append_fmt("`%.*s`", pcn.length(), pcn.ptr()))) {
+            } else if (OB_FAIL(pk_schemas.push_back(pc))) {
+            }
+          }
+        }
+        if (OB_SUCC(ret)) {
+          ObSqlString read_sql;
+          if (OB_FAIL(read_sql.assign_fmt("SELECT %.*s FROM `%.*s`.`%.*s`",
+                     pk_cols.length(), pk_cols.ptr(),
+                     db_name.length(), db_name.ptr(),
+                     tb_name.length(), tb_name.ptr()))) {
+          } else if (!spred.empty()
+                     && OB_FAIL(read_sql.append_fmt(" WHERE %.*s", spred.length(), spred.ptr()))) {
+          }
+          ObArenaAllocator allocator("AiColRetry");
+          ObSEArray<ObString, 32> pk_preds;
+          if (OB_SUCC(ret)) {
+            SMART_VAR(ObMySQLProxy::MySQLResult, res) {
+              common::sqlclient::ObMySQLResult *result = NULL;
+              if (OB_FAIL(proxy->read(res, read_sql.ptr()))) {
+              } else if (OB_ISNULL(result = res.get_result())) {
+                ret = OB_ERR_UNEXPECTED;
+              } else {
+                while (OB_SUCC(ret)) {
+                  const int tmp_ret = result->next();
+                  if (OB_ITER_END == tmp_ret) {
+                    break;
+                  } else if (OB_FAIL(tmp_ret)) {
+                    ret = tmp_ret;
+                    break;
+                  } else {
+                    ObSqlString pred;
+                    for (int64_t i = 0; OB_SUCC(ret) && i < pk_schemas.count(); ++i) {
+                      const share::schema::ObColumnSchemaV2 *pc = pk_schemas.at(i);
+                      const ObString &pcn = pc->get_column_name_str();
+                      if (i > 0 && OB_FAIL(pred.append(" and "))) {
+                      } else if (OB_FAIL(pred.append_fmt("`%.*s` = ", pcn.length(), pcn.ptr()))) {
+                      } else if (ob_is_integer_type(pc->get_data_type())) {
+                        int64_t v = 0;
+                        if (OB_FAIL(result->get_int(i, v))) {
+                        } else if (OB_FAIL(pred.append_fmt("%ld", v))) {
+                        }
+                      } else {
+                        ObString v;
+                        if (OB_FAIL(result->get_varchar(i, v))) {
+                        } else if (OB_FAIL(pred.append("'"))) {
+                        } else if (OB_FAIL(ai_retry_escape(pred, v))) {
+                        } else if (OB_FAIL(pred.append("'"))) {
+                        }
+                      }
+                    }
+                    if (OB_SUCC(ret)) {
+                      ObString pcopy;
+                      if (OB_FAIL(ob_write_string(allocator, pred.string(), pcopy))) {
+                      } else if (OB_FAIL(pk_preds.push_back(pcopy))) {
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if (OB_SUCC(ret) && pk_preds.count() > 0) {
+            ObMySQLTransaction trans;
+            if (OB_FAIL(trans.start(proxy))) {
+            } else {
+              for (int64_t i = 0; OB_SUCC(ret) && i < pk_preds.count(); ++i) {
+                const ObString &pkp = pk_preds.at(i);
+                const int64_t reqid = ob_ai_column_alloc_request_id();
+                ObSqlString dsql;
+                ObSqlString usql;
+                ObSqlString isql;
+                int64_t affected = 0;
+                if (OB_FAIL(dsql.assign_fmt("DELETE FROM oceanbase.__all_ai_column_task "
+                           "WHERE table_id = %lu AND column_id = %lu AND rowkey_predicate = '",
+                           table_id, column_id))) {
+                } else if (OB_FAIL(ai_retry_escape(dsql, pkp))) {
+                } else if (OB_FAIL(dsql.append("'"))) {
+                } else if (OB_FAIL(trans.write(dsql.ptr(), affected))) {
+                } else if (OB_FAIL(usql.assign_fmt("UPDATE `%.*s`.`%.*s` SET `%.*s` = NULL, `%.*s` = 0",
+                           db_name.length(), db_name.ptr(), tb_name.length(), tb_name.ptr(),
+                           result_name.length(), result_name.ptr(),
+                           state_name.length(), state_name.ptr()))) {
+                } else if (OB_NOT_NULL(req_col)
+                           && OB_FAIL(usql.append_fmt(", `%.*s` = %ld",
+                              req_col->get_column_name_str().length(),
+                              req_col->get_column_name_str().ptr(), reqid))) {
+                } else if (OB_FAIL(usql.append_fmt(" WHERE %.*s", pkp.length(), pkp.ptr()))) {
+                } else if (OB_FAIL(trans.write(usql.ptr(), affected))) {
+                } else if (OB_FAIL(isql.assign_fmt("INSERT INTO oceanbase.__all_ai_column_task("
+                           "table_id,column_id,request_id,column_name,rowkey_predicate,eligible_ts,"
+                           "next_retry_ts,state,retry_count,model_name,result_type,normalized_expr,"
+                           "gmt_create,gmt_modified) VALUES(%lu,%lu,%ld,'",
+                           table_id, column_id, reqid))) {
+                } else if (OB_FAIL(ai_retry_escape(isql, result_name))) {
+                } else if (OB_FAIL(isql.append("','"))) {
+                } else if (OB_FAIL(ai_retry_escape(isql, pkp))) {
+                } else if (OB_FAIL(isql.append_fmt("',now(6),now(6),0,0,'"))) {
+                } else if (OB_FAIL(ai_retry_escape(isql, model_name))) {
+                } else if (OB_FAIL(isql.append_fmt("',%ld,'", result_type))) {
+                } else if (OB_FAIL(ai_retry_escape(isql, normalized))) {
+                } else if (OB_FAIL(isql.append("',now(6),now(6))"))) {
+                } else if (OB_FAIL(trans.write(isql.ptr(), affected))) {
+                }
+              }
+              if (trans.is_started()) {
+                int tmp_end = trans.end(OB_SUCC(ret));
+                if (OB_SUCCESS != tmp_end && OB_SUCC(ret)) {
+                  ret = tmp_end;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return ret;
+}
+
 int ObAlterTableExecutor::execute(ObExecContext &ctx, ObAlterTableStmt &stmt)
 {
   int ret = OB_SUCCESS;
@@ -768,6 +1127,10 @@ int ObAlterTableExecutor::execute(ObExecContext &ctx, ObAlterTableStmt &stmt)
       OZ (query::serialize_root_service_call(
           [&]{ return ctx.root_command_service().alter_trigger(stmt.get_tg_arg()); }),
           GCTX.self_addr());
+    }
+  } else if (stmt.is_ai_column_retry()) {
+    if (OB_FAIL(ai_column_retry_execute(ctx, stmt))) {
+      LOG_WARN("fail to execute ai column retry", K(ret));
     }
   } else {
     ObSQLSessionInfo *my_session = NULL;

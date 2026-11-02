@@ -99,6 +99,10 @@ int ObServer::get_lower_bound_freeze_info(const int64_t snapshot_version, share:
 #include "rpc/ob_request.h"
 #include "storage/blocksstable/ob_block_sstable_struct.h"
 #include "standby/standby_module.h"
+#include "common/mysqlclient/ob_mysql_transaction.h"
+#include "lib/string/ob_sql_string.h"
+#include "share/ai_service/ob_ai_service_struct.h"
+#include "sql/engine/expr/ob_expr_ai/ob_ai_func_utils.h"
 
 using namespace oceanbase::lib;
 using namespace oceanbase::common;
@@ -125,6 +129,485 @@ int set_bootstrap_parameter(const char *name, const char *value)
     if (!error.ok) {
       ret = OB_INVALID_CONFIG;
       LOG_ERROR("invalid startup parameter", K(ret), K(name), "detail", error.message.c_str());
+    }
+  }
+  return ret;
+}
+
+static void ai_worker_parse_spec(const ObString &spec, const int64_t field_idx, ObString &out)
+{
+  out.reset();
+  ObString fields[12];
+  int64_t fcnt = 0;
+  const char *p = spec.ptr();
+  const int64_t slen = spec.length();
+  int64_t start = 0;
+  for (int64_t k = 0; k <= slen && fcnt < 12 && OB_NOT_NULL(p); ++k) {
+    if (k == slen || p[k] == '\n') {
+      fields[fcnt++].assign_ptr(p + start, static_cast<int32_t>(k - start));
+      start = k + 1;
+    }
+  }
+  if (field_idx >= 0 && field_idx < fcnt) {
+    out = fields[field_idx];
+  }
+}
+
+static int ai_worker_escape(ObSqlString &sql, const ObString &s)
+{
+  int ret = OB_SUCCESS;
+  for (int64_t i = 0; OB_SUCC(ret) && i < s.length(); ++i) {
+    const char c = s.ptr()[i];
+    if (c == '\'' || c == '\\') {
+      ret = sql.append_fmt("%c%c", c, c);
+    } else {
+      ret = sql.append_fmt("%c", c);
+    }
+  }
+  return ret;
+}
+
+static int ai_worker_read_string(common::ObIAllocator &alloc,
+                                 const ObString &sql,
+                                 ObString &out,
+                                 bool &got)
+{
+  int ret = OB_SUCCESS;
+  ObMySQLProxy *proxy = GCTX.sql_proxy_;
+  got = false;
+  out.reset();
+  if (OB_ISNULL(proxy)) {
+    ret = OB_NOT_INIT;
+  } else {
+    SMART_VAR(ObMySQLProxy::MySQLResult, res) {
+      common::sqlclient::ObMySQLResult *result = nullptr;
+      if (OB_FAIL(proxy->read(res, sql.ptr()))) {
+      } else if (OB_ISNULL(result = res.get_result())) {
+        ret = OB_ERR_UNEXPECTED;
+      } else {
+        int tmp_ret = result->next();
+        if (OB_ITER_END == tmp_ret) {
+          got = false;
+        } else if (OB_FAIL(tmp_ret)) {
+          ret = tmp_ret;
+        } else {
+          ObString tmp;
+          if (OB_FAIL(result->get_varchar(static_cast<int64_t>(0), tmp))) {
+          } else if (OB_FAIL(ob_write_string(alloc, tmp, out))) {
+          } else {
+            got = true;
+          }
+        }
+      }
+    }
+  }
+  return ret;
+}
+
+static int ai_worker_read_int64(const ObString &sql, int64_t &out, bool &got)
+{
+  int ret = OB_SUCCESS;
+  ObMySQLProxy *proxy = GCTX.sql_proxy_;
+  got = false;
+  out = 0;
+  if (OB_ISNULL(proxy)) {
+    ret = OB_NOT_INIT;
+  } else {
+    SMART_VAR(ObMySQLProxy::MySQLResult, res) {
+      common::sqlclient::ObMySQLResult *result = nullptr;
+      if (OB_FAIL(proxy->read(res, sql.ptr()))) {
+      } else if (OB_ISNULL(result = res.get_result())) {
+        ret = OB_ERR_UNEXPECTED;
+      } else {
+        int tmp_ret = result->next();
+        if (OB_ITER_END == tmp_ret) {
+          got = false;
+        } else if (OB_FAIL(tmp_ret)) {
+          ret = tmp_ret;
+        } else {
+          if (OB_FAIL(result->get_int(static_cast<int64_t>(0), out))) {
+          } else {
+            got = true;
+          }
+        }
+      }
+    }
+  }
+  return ret;
+}
+
+struct AiTaskItem
+{
+  int64_t table_id_;
+  int64_t column_id_;
+  int64_t request_id_;
+  int64_t state_;
+  int64_t retry_count_;
+  int64_t result_type_;
+  ObString column_name_;
+  ObString rowkey_pred_;
+  ObString model_name_;
+  ObString normalized_;
+};
+
+class AiColumnSyncWorker : public common::ObTimerTask
+{
+public:
+  AiColumnSyncWorker() : is_inited_(false) {}
+  virtual ~AiColumnSyncWorker() {}
+
+  int start()
+  {
+    int ret = OB_SUCCESS;
+    if (is_inited_) {
+      ret = OB_INIT_TWICE;
+    } else if (OB_FAIL(timer_.init("AiColumnSync", common::ObMemAttr("AiColumnSync")))) {
+      LOG_WARN("fail to init ai column sync timer", KR(ret));
+    } else if (OB_FAIL(timer_.schedule(*this, PERIOD_US, true /*repeat*/))) {
+      LOG_WARN("fail to schedule ai column sync task", KR(ret));
+    } else {
+      is_inited_ = true;
+      LOG_INFO("ai column sync worker started");
+    }
+    return ret;
+  }
+  void stop() { if (is_inited_) { timer_.stop(); } }
+  void wait() { if (is_inited_) { timer_.wait(); } }
+  void destroy() { if (is_inited_) { timer_.destroy(); is_inited_ = false; } }
+
+  virtual void runTimerTask() override
+  {
+    ObCurTraceId::init(GCTX.self_addr());
+    do_work();
+  }
+
+private:
+  void do_work();
+  int process_group(common::ObIAllocator &alloc, ObIArray<AiTaskItem> &group);
+  static const int64_t PERIOD_US = 150 * 1000; // 150ms
+  common::ObTimer timer_;
+  bool is_inited_;
+};
+
+AiColumnSyncWorker &get_ai_column_sync_worker()
+{
+  static AiColumnSyncWorker s_worker;
+  return s_worker;
+}
+
+void AiColumnSyncWorker::do_work()
+{
+  int ret = OB_SUCCESS;
+  ObArenaAllocator allocator("AiColSync");
+  ObSEArray<AiTaskItem, 64> tasks;
+  if (OB_ISNULL(GCTX.sql_proxy_)) {
+    // server not ready
+  } else if (!share::schema::ObMultiVersionSchemaService::get_instance().is_runtime_schema_ready()) {
+    // schema not ready
+  } else {
+    ObSqlString sql;
+    if (OB_FAIL(sql.assign_fmt(
+            "SELECT table_id, column_id, request_id, column_name, rowkey_predicate, "
+            "model_name, normalized_expr, result_type, state, retry_count "
+            "FROM oceanbase.__all_ai_column_task "
+            "WHERE eligible_ts <= now(6) ORDER BY table_id, request_id LIMIT 128"))) {
+    } else {
+      SMART_VAR(ObMySQLProxy::MySQLResult, res) {
+        common::sqlclient::ObMySQLResult *result = nullptr;
+        if (OB_FAIL(GCTX.sql_proxy_->read(res, sql.ptr()))) {
+          LOG_WARN("fail to read ai column tasks", KR(ret));
+        } else if (OB_ISNULL(result = res.get_result())) {
+          ret = OB_ERR_UNEXPECTED;
+        } else {
+          while (OB_SUCC(ret)) {
+            ret = result->next();
+            if (OB_ITER_END == ret) {
+              ret = OB_SUCCESS;
+              break;
+            } else if (OB_FAIL(ret)) {
+              break;
+            } else {
+              AiTaskItem item;
+              ObString cn, rp, mn, ne;
+              if (OB_FAIL(result->get_int("table_id", item.table_id_))) {
+              } else if (OB_FAIL(result->get_int("column_id", item.column_id_))) {
+              } else if (OB_FAIL(result->get_int("request_id", item.request_id_))) {
+              } else if (OB_FAIL(result->get_varchar("column_name", cn))) {
+              } else if (OB_FAIL(result->get_varchar("rowkey_predicate", rp))) {
+              } else if (OB_FAIL(result->get_varchar("model_name", mn))) {
+              } else if (OB_FAIL(result->get_varchar("normalized_expr", ne))) {
+              } else if (OB_FAIL(result->get_int("result_type", item.result_type_))) {
+              } else if (OB_FAIL(result->get_int("state", item.state_))) {
+              } else if (OB_FAIL(result->get_int("retry_count", item.retry_count_))) {
+              } else if (OB_FAIL(ob_write_string(allocator, cn, item.column_name_))) {
+              } else if (OB_FAIL(ob_write_string(allocator, rp, item.rowkey_pred_))) {
+              } else if (OB_FAIL(ob_write_string(allocator, mn, item.model_name_))) {
+              } else if (OB_FAIL(ob_write_string(allocator, ne, item.normalized_))) {
+              } else if (OB_FAIL(tasks.push_back(item))) {
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (OB_SUCC(ret)) {
+    int64_t i = 0;
+    while (OB_SUCC(ret) && i < tasks.count()) {
+      int64_t j = i + 1;
+      while (j < tasks.count()
+             && tasks.at(j).table_id_ == tasks.at(i).table_id_
+             && tasks.at(j).request_id_ == tasks.at(i).request_id_) {
+        ++j;
+      }
+      ObSEArray<AiTaskItem, 8> group;
+      for (int64_t k = i; OB_SUCC(ret) && k < j; ++k) {
+        if (OB_FAIL(group.push_back(tasks.at(k)))) {
+        }
+      }
+      if (OB_SUCC(ret)) {
+        if (OB_FAIL(process_group(allocator, group))) {
+          LOG_WARN("fail to process ai column group", KR(ret),
+                   "table_id", tasks.at(i).table_id_, "request_id", tasks.at(i).request_id_);
+          ret = OB_SUCCESS;
+        }
+      }
+      i = j;
+    }
+  }
+}
+
+int AiColumnSyncWorker::process_group(common::ObIAllocator &alloc, ObIArray<AiTaskItem> &group)
+{
+  int ret = OB_SUCCESS;
+  share::schema::ObSchemaGetterGuard guard;
+  const share::schema::ObTableSchema *ts = nullptr;
+  const share::schema::ObDatabaseSchema *ds = nullptr;
+  const int64_t table_id = group.at(0).table_id_;
+  const int64_t request_id = group.at(0).request_id_;
+  bool abort_group = false; // stale result or the row/table is gone: only remove tasks
+  ObSEArray<ObString, 8> results;
+  ObSEArray<bool, 8> ok_flags;
+  ObSEArray<int64_t, 8> max_retries_arr;
+  if (group.count() <= 0) {
+    ret = OB_INVALID_ARGUMENT;
+  } else if (OB_FAIL(share::schema::ObMultiVersionSchemaService::get_instance().get_runtime_schema_guard(guard))) {
+  } else if (OB_FAIL(guard.get_table_schema(static_cast<uint64_t>(table_id), ts))) {
+    ret = OB_SUCCESS;
+    abort_group = true;
+  } else if (OB_ISNULL(ts)) {
+    abort_group = true;
+  } else if (OB_FAIL(guard.get_database_schema(ts->get_database_id(), ds))) {
+  } else if (OB_ISNULL(ds)) {
+    ret = OB_ERR_UNEXPECTED;
+  }
+
+  // Evaluate the prompt and call the model for every column of the group.
+  for (int64_t c = 0; OB_SUCC(ret) && !abort_group && c < group.count(); ++c) {
+    AiTaskItem &item = group.at(c);
+    ObString prompt_expr;
+    int64_t max_retries = 0;
+    const share::schema::ObColumnSchemaV2 *spec_col =
+        ts->get_column_schema(static_cast<uint64_t>(item.column_id_) + 3);
+    if (OB_NOT_NULL(spec_col)) {
+      ObString rv;
+      ai_worker_parse_spec(spec_col->get_comment(), 2, rv);
+      for (int64_t p = 0; p < rv.length(); ++p) {
+        if (rv.ptr()[p] >= '0' && rv.ptr()[p] <= '9') {
+          max_retries = max_retries * 10 + (rv.ptr()[p] - '0');
+        }
+      }
+      ai_worker_parse_spec(spec_col->get_comment(), 8, prompt_expr);
+    }
+    if (OB_FAIL(max_retries_arr.push_back(max_retries))) {
+    } else if (prompt_expr.empty()) {
+      abort_group = true;
+    } else {
+      ObSqlString psql;
+      if (OB_FAIL(psql.assign_fmt("SELECT "))) {
+      } else if (OB_FAIL(psql.append(prompt_expr))) {
+      } else if (OB_FAIL(psql.append_fmt(" FROM `%s`.`%s` WHERE %.*s",
+                     ds->get_database_name(), ts->get_table_name(),
+                     static_cast<int32_t>(item.rowkey_pred_.length()), item.rowkey_pred_.ptr()))) {
+      } else {
+        ObString prompt_val;
+        bool got = false;
+        if (OB_FAIL(ai_worker_read_string(alloc, psql.ptr(), prompt_val, got))) {
+        } else if (!got) {
+          abort_group = true;
+        } else {
+          bool model_ok = false;
+          ObString result_copy;
+          ObAIFuncExprInfo *info = nullptr;
+          omt::ObAiServiceGuard svc_guard;
+          omt::ObAiService *ai_service =
+              ::oceanbase::share::server_service<::oceanbase::omt::ObAiService>();
+          const share::ObAiModelEndpointInfo *ep = nullptr;
+          ObString result_str;
+          ObString model_copy = item.model_name_;
+          ObString sys_copy = item.normalized_;
+          ObString user_copy = prompt_val;
+          int model_ret = ObAIFuncUtils::get_ai_func_info(alloc, model_copy, info);
+          if (OB_SUCCESS == model_ret && OB_NOT_NULL(ai_service)) {
+            model_ret = ai_service->get_ai_service_guard(svc_guard);
+          }
+          if (OB_SUCCESS == model_ret) {
+            model_ret = svc_guard.get_ai_endpoint_by_ai_model_name(model_copy, ep, false);
+          }
+          if (OB_SUCCESS == model_ret && OB_NOT_NULL(info) && OB_NOT_NULL(ep)) {
+            ObAIFuncModel model(alloc, *info, *ep);
+            if (ObAIFuncUtils::is_dense_embedding_type(info)) {
+              model_ret = model.call_dense_embedding(user_copy, nullptr, result_str);
+            } else {
+              model_ret = model.call_completion_with_system(sys_copy, user_copy, nullptr, result_str);
+            }
+          }
+          if (OB_SUCCESS != model_ret) {
+            LOG_WARN("ai column model call failed, will retry later", KR(model_ret));
+          } else if (OB_FAIL(ob_write_string(alloc, result_str, result_copy))) {
+          } else {
+            model_ok = true;
+          }
+          if (OB_SUCC(ret)) {
+            if (OB_FAIL(ok_flags.push_back(model_ok))) {
+            } else if (OB_FAIL(results.push_back(model_ok ? result_copy : ObString()))) {
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Stale guard: only the latest request for a row is allowed to publish.
+  if (OB_SUCC(ret) && !abort_group) {
+    ObSqlString msql;
+    int64_t max_req = 0;
+    bool got_max = false;
+    if (OB_FAIL(msql.assign_fmt(
+            "SELECT ifnull(max(request_id), 0) FROM oceanbase.__all_ai_column_task "
+            "WHERE table_id = %ld AND rowkey_predicate = '", table_id))) {
+    } else if (OB_FAIL(ai_worker_escape(msql, group.at(0).rowkey_pred_))) {
+    } else if (OB_FAIL(msql.append("'"))) {
+    } else if (OB_FAIL(ai_worker_read_int64(msql.ptr(), max_req, got_max))) {
+    } else if (got_max && max_req > 0 && max_req != request_id) {
+      abort_group = true;
+    }
+  }
+
+  if (OB_SUCC(ret)) {
+    ObMySQLTransaction trans;
+    if (OB_FAIL(trans.start(GCTX.sql_proxy_))) {
+      LOG_WARN("fail to start ai column group transaction", KR(ret));
+    } else {
+      if (abort_group) {
+        ObSqlString dsql;
+        int64_t affected = 0;
+        if (OB_FAIL(dsql.assign_fmt("DELETE FROM oceanbase.__all_ai_column_task "
+                                    "WHERE table_id = %ld AND request_id = %ld",
+                                    table_id, request_id))) {
+        } else if (OB_FAIL(trans.write(dsql.ptr(), affected))) {
+          LOG_WARN("fail to delete stale ai column tasks", KR(ret));
+        }
+      } else {
+        bool all_ok = true;
+        for (int64_t c = 0; c < ok_flags.count(); ++c) {
+          if (!ok_flags.at(c)) {
+            all_ok = false;
+          }
+        }
+        if (all_ok) {
+          for (int64_t c = 0; OB_SUCC(ret) && c < group.count(); ++c) {
+            AiTaskItem &item = group.at(c);
+            ObSqlString usql;
+            int64_t affected = 0;
+            const share::schema::ObColumnSchemaV2 *state_col =
+                ts->get_column_schema(static_cast<uint64_t>(item.column_id_) + 1);
+            const share::schema::ObColumnSchemaV2 *result_col =
+                ts->get_column_schema(static_cast<uint64_t>(item.column_id_));
+            const bool is_vector_col = (OB_NOT_NULL(result_col) && result_col->is_collection());
+            if (OB_FAIL(usql.assign_fmt("UPDATE `%s`.`%s` SET `%.*s` = ",
+                           ds->get_database_name(), ts->get_table_name(),
+                           item.column_name_.length(), item.column_name_.ptr()))) {
+            } else if (is_vector_col && OB_FAIL(usql.append(results.at(c)))) {
+              // vector literal, no surrounding quotes
+            } else if (!is_vector_col && OB_FAIL(usql.append("'"))) {
+            } else if (!is_vector_col && OB_FAIL(ai_worker_escape(usql, results.at(c)))) {
+            } else if (!is_vector_col && OB_FAIL(usql.append("'"))) {
+            } else if (OB_NOT_NULL(state_col)
+                       && OB_FAIL(usql.append_fmt(", `%.*s` = %d",
+                          state_col->get_column_name_str().length(),
+                          state_col->get_column_name_str().ptr(),
+                          static_cast<int>(OB_AI_COLUMN_STATE_READY)))) {
+            } else if (OB_FAIL(usql.append_fmt(" WHERE %.*s",
+                           static_cast<int32_t>(item.rowkey_pred_.length()), item.rowkey_pred_.ptr()))) {
+            } else if (OB_FAIL(trans.write(usql.ptr(), affected))) {
+              LOG_WARN("fail to write ai column result", KR(ret), K(item.column_id_));
+            }
+          }
+          if (OB_SUCC(ret)) {
+            ObSqlString dsql;
+            int64_t affected = 0;
+            if (OB_FAIL(dsql.assign_fmt("DELETE FROM oceanbase.__all_ai_column_task "
+                                        "WHERE table_id = %ld AND request_id = %ld",
+                                        table_id, request_id))) {
+            } else if (OB_FAIL(trans.write(dsql.ptr(), affected))) {
+              LOG_WARN("fail to delete ai column group tasks", KR(ret));
+            }
+          }
+        } else {
+          for (int64_t c = 0; OB_SUCC(ret) && c < group.count(); ++c) {
+            AiTaskItem &item = group.at(c);
+            if (ok_flags.at(c)) {
+              // successful columns are not published alone; keep their task and
+              // retry together with the rest of the group.
+              continue;
+            }
+            int64_t max_retries = (c < max_retries_arr.count()) ? max_retries_arr.at(c) : 0;
+            ObSqlString usql;
+            int64_t affected = 0;
+            if (item.retry_count_ + 1 > max_retries) {
+              if (OB_FAIL(usql.assign_fmt("DELETE FROM oceanbase.__all_ai_column_task "
+                                          "WHERE table_id = %ld AND column_id = %ld AND request_id = %ld",
+                                          table_id, item.column_id_, request_id))) {
+              } else if (OB_FAIL(trans.write(usql.ptr(), affected))) {
+                LOG_WARN("fail to delete terminal ai column task", KR(ret), K(item.column_id_));
+              } else {
+                const share::schema::ObColumnSchemaV2 *state_col =
+                    ts->get_column_schema(static_cast<uint64_t>(item.column_id_) + 1);
+                usql.reuse();
+                if (OB_NOT_NULL(state_col)
+                    && OB_FAIL(usql.assign_fmt("UPDATE `%s`.`%s` SET `%.*s` = %d WHERE %.*s",
+                        ds->get_database_name(), ts->get_table_name(),
+                        state_col->get_column_name_str().length(),
+                        state_col->get_column_name_str().ptr(),
+                        static_cast<int>(OB_AI_COLUMN_STATE_FAILED),
+                        static_cast<int32_t>(item.rowkey_pred_.length()),
+                        item.rowkey_pred_.ptr()))) {
+                } else if (OB_NOT_NULL(state_col) && OB_FAIL(trans.write(usql.ptr(), affected))) {
+                  LOG_WARN("fail to mark ai column failed", KR(ret), K(item.column_id_));
+                }
+              }
+            } else if (OB_FAIL(usql.assign_fmt(
+                           "UPDATE oceanbase.__all_ai_column_task SET state = 3, "
+                           "retry_count = retry_count + 1, "
+                           "eligible_ts = date_add(now(6), interval 200000 microsecond), "
+                           "next_retry_ts = date_add(now(6), interval 200000 microsecond), "
+                           "gmt_modified = now(6) "
+                           "WHERE table_id = %ld AND column_id = %ld AND request_id = %ld",
+                           table_id, item.column_id_, request_id))) {
+            } else if (OB_FAIL(trans.write(usql.ptr(), affected))) {
+              LOG_WARN("fail to update ai column retry state", KR(ret), K(item.column_id_));
+            }
+          }
+        }
+      }
+      if (trans.is_started()) {
+        int tmp_ret = trans.end(OB_SUCC(ret));
+        if (OB_SUCCESS != tmp_ret && OB_SUCC(ret)) {
+          ret = tmp_ret;
+        }
+      }
     }
   }
   return ret;
@@ -1284,6 +1767,14 @@ int ObServer::start()
     }
 
     if (OB_SUCC(ret)) {
+      if (OB_FAIL(get_ai_column_sync_worker().start())) {
+        LOG_ERROR("fail to start ai column sync worker", KR(ret));
+      } else {
+        FLOG_INFO("success to start ai column sync worker");
+      }
+    }
+
+    if (OB_SUCC(ret)) {
       FLOG_INFO("[OBSERVER_NOTICE] server instance start succeed");
       LOG_DBA_INFO_V2(OB_SERVER_INSTANCE_START_SUCCESS,
                       DBA_STEP_INC_INFO(server_start),
@@ -1596,6 +2087,11 @@ int ObServer::stop()
     FLOG_INFO("begin to stop storage object mgr");
     OB_STORAGE_OBJECT_MGR.stop();
     FLOG_INFO("storage object mgr stopped");
+
+    FLOG_INFO("begin to stop ai column sync worker");
+    get_ai_column_sync_worker().stop();
+    get_ai_column_sync_worker().wait();
+    FLOG_INFO("ai column sync worker stopped");
 
     FLOG_INFO("begin to stop timer monitor");
     ObTimerMonitor::get_instance().stop();

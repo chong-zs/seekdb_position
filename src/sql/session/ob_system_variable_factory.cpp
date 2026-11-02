@@ -717,6 +717,7 @@ int ObSysVarFactory::create_all_sys_vars_()
         + sizeof(ObSysVarRuntimeBloomFilterMaxSize)
         + sizeof(ObSysVarAutomaticSpPrivileges)
         + sizeof(ObSysVarObEnablePlCache)
+        + sizeof(ObSysVarAiColumnStrictRead)
         + sizeof(ObSysVarObDefaultLobInrowThreshold)
         + sizeof(ObSysVarEnableStorageCardinalityEstimation)
         + sizeof(ObSysVarLcTimeNames)
@@ -2747,6 +2748,15 @@ int ObSysVarFactory::create_all_sys_vars_()
       } else {
         store_buf_[share::ObSysVarsToIdxMap::get_store_idx(static_cast<int64_t>(share::SYS_VAR_OB_ENABLE_PL_CACHE))] = sys_var_ptr;
         ptr = (void *)((char *)ptr + sizeof(ObSysVarObEnablePlCache));
+      }
+    }
+    if (OB_SUCC(ret)) {
+      if (OB_ISNULL(sys_var_ptr = new (ptr)ObSysVarAiColumnStrictRead())) {
+        ret = OB_ALLOCATE_MEMORY_FAILED;
+        LOG_ERROR("fail to new ObSysVarAiColumnStrictRead", K(ret));
+      } else {
+        store_buf_[share::ObSysVarsToIdxMap::get_store_idx(static_cast<int64_t>(share::SYS_VAR_AI_COLUMN_STRICT_READ))] = sys_var_ptr;
+        ptr = (void *)((char *)ptr + sizeof(ObSysVarAiColumnStrictRead));
       }
     }
     if (OB_SUCC(ret)) {
@@ -8437,6 +8447,10 @@ int ObSysVarFactory::create_sys_var(ObIAllocator &allocator_, share::ObSysVarCla
     }
     case share::SYS_VAR_OB_ENABLE_PL_CACHE: {
       ret = create_one_sys_var<ObSysVarObEnablePlCache>(allocator_, sys_var_ptr, "ObSysVarObEnablePlCache");
+      break;
+    }
+    case share::SYS_VAR_AI_COLUMN_STRICT_READ: {
+      ret = create_one_sys_var<ObSysVarAiColumnStrictRead>(allocator_, sys_var_ptr, "ObSysVarAiColumnStrictRead");
       break;
     }
     case share::SYS_VAR_OB_DEFAULT_LOB_INROW_THRESHOLD: {

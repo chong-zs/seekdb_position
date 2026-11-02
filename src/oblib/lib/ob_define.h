@@ -638,6 +638,15 @@ const char *const OB_VEC_SPIV_VALUE_COLUMN_NAME_PREFIX = "__spiv_value";
 const char *const OB_HYBRID_VEC_CHUNK_VALUE_COLUMN_NAME_PREFIX = "__chunk";
 const char *const OB_HYBRID_VEC_EMBEDDED_VECTOR_COLUMN_NAME_PREFIX = "__embedded_vector";
 
+// ai column hidden columns
+const char *const OB_AI_STATE_COLUMN_NAME_PREFIX = "__ai_state";
+const char *const OB_AI_REQUEST_COLUMN_NAME_PREFIX = "__ai_request";
+const char *const OB_AI_RESULT_SPEC_COLUMN_NAME_PREFIX = "__ai_result_spec";
+// ai column row-level state values persisted in the __ai_state hidden column
+const int8_t OB_AI_COLUMN_STATE_PENDING = 0;
+const int8_t OB_AI_COLUMN_STATE_READY = 1;
+const int8_t OB_AI_COLUMN_STATE_FAILED = 2;
+
 const char *const OB_VEC_IVF_CENTER_ID_COLUMN_NAME_PREFIX = "__ivf_center_id";
 const char *const OB_VEC_IVF_CENTER_VECTOR_COLUMN_NAME_PREFIX = "__ivf_center_vector";
 const char *const OB_VEC_IVF_DATA_VECTOR_COLUMN_NAME_PREFIX = "__ivf_data_vector";

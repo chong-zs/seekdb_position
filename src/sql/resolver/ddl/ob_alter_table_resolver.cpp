@@ -588,6 +588,11 @@ int ObAlterTableResolver::resolve_action_list(const ParseNode &node)
             }
             break;
         }
+        case T_AI_COLUMN_RETRY: {
+            if (OB_FAIL(resolve_ai_column_retry(*action_node))) {
+            }
+            break;
+        }
         default: {
             ret = OB_ERR_UNEXPECTED;
             SQL_RESV_LOG(WARN, "Unknown alter table action %d", K_(action_node->type), K(ret));
@@ -596,6 +601,11 @@ int ObAlterTableResolver::resolve_action_list(const ParseNode &node)
           }
         }
       }
+    }
+    if (OB_SUCC(ret) && alter_table_stmt->is_ai_column_retry()
+        && alter_table_stmt->get_alter_table_action_count() > 1) {
+      ret = OB_NOT_SUPPORTED;
+      LOG_USER_ERROR(OB_NOT_SUPPORTED, "combining AI COLUMN RETRY with another ALTER action");
     }
     if (OB_FAIL(ret)) {
     } else if (OB_FAIL(check_skip_index(alter_table_stmt->get_alter_table_arg().alter_table_schema_))) {
@@ -3457,6 +3467,9 @@ int ObAlterTableResolver::resolve_add_column(const ParseNode &node, ObColumnName
         if (OB_SUCC(ret)) {
           if (OB_FAIL(alter_table_stmt->add_column(alter_column_schema))) {
           } else if (FALSE_IT(alter_table_stmt->set_sql_mode(session_info_->get_sql_mode()))) {
+          } else if (AI_COLUMN_DEFINITION_NUM_CHILD == node.children_[i]->num_child_
+                     && OB_FAIL(add_ai_hidden_cols_for_alter(alter_column_schema, *alter_table_stmt))) {
+            SQL_RESV_LOG(WARN, "fail to add ai hidden cols for alter", K(ret));
           }
         }
       }
@@ -3502,6 +3515,72 @@ int ObAlterTableResolver::get_table_schema_all_column_schema(
   int ret = OB_SUCCESS;
   for (int64_t i = 0; OB_SUCC(ret) && i < table_schema.get_column_count(); ++i) {
     OZ (resolved_cols.push_back(table_schema.get_column_schema_by_idx(i)), i, table_schema);
+  }
+  return ret;
+}
+
+int ObAlterTableResolver::resolve_ai_column_retry(const ParseNode &node)
+{
+  int ret = OB_SUCCESS;
+  ObAlterTableStmt *alter_table_stmt = get_alter_table_stmt();
+  if (OB_ISNULL(alter_table_stmt) || OB_ISNULL(table_schema_)
+      || node.num_child_ < 1 || OB_ISNULL(node.children_) || OB_ISNULL(node.children_[0])) {
+    ret = OB_ERR_UNEXPECTED;
+    SQL_RESV_LOG(WARN, "invalid ai column retry parse tree", K(ret));
+  } else {
+    const ParseNode *col_node = node.children_[0];
+    ObString col_name(static_cast<int32_t>(col_node->str_len_), col_node->str_value_);
+    const ObColumnSchemaV2 *col = table_schema_->get_column_schema(col_name);
+    if (OB_ISNULL(col) || col->is_hidden()
+        || 0 == (col->get_column_flags() & AI_RESULT_COLUMN_FLAG)) {
+      ret = OB_NOT_SUPPORTED;
+      LOG_USER_ERROR(OB_NOT_SUPPORTED, "retrying a column that is not an AI column");
+    } else {
+      alter_table_stmt->set_ai_column_retry(true);
+      alter_table_stmt->set_ai_retry_column_id(col->get_column_id());
+    }
+  }
+  return ret;
+}
+
+int ObAlterTableResolver::add_ai_hidden_cols_for_alter(
+    const ObColumnSchemaV2 &ai_col, ObAlterTableStmt &stmt)
+{
+  int ret = OB_SUCCESS;
+  struct AiHiddenDef {
+    const char *prefix_;
+    int64_t flag_;
+    ObObjType type_;
+    int64_t length_;
+  };
+  const AiHiddenDef defs[3] = {
+    { OB_AI_STATE_COLUMN_NAME_PREFIX, AI_STATE_COLUMN_FLAG, ObTinyIntType, 0 },
+    { OB_AI_REQUEST_COLUMN_NAME_PREFIX, AI_REQUEST_COLUMN_FLAG, ObVarcharType, 512 },
+    { OB_AI_RESULT_SPEC_COLUMN_NAME_PREFIX, AI_RESULT_SPEC_COLUMN_FLAG, ObVarcharType, 4096 }
+  };
+  const ObString &ai_name = ai_col.get_column_name_str();
+  for (int64_t i = 0; OB_SUCC(ret) && i < 3; ++i) {
+    char name_buf[OB_MAX_COLUMN_NAME_LENGTH] = {'\0'};
+    int64_t npos = 0;
+    AlterColumnSchema hidden;
+    hidden.alter_type_ = OB_DDL_ADD_COLUMN;
+    hidden.set_is_hidden(true);
+    hidden.set_nullable(true);
+    hidden.set_data_type(defs[i].type_);
+    if (defs[i].length_ > 0) {
+      hidden.set_data_length(defs[i].length_);
+    }
+    hidden.set_collation_type(CS_TYPE_BINARY);
+    if (defs[i].length_ > 0) {
+      hidden.set_charset_type(CHARSET_UTF8MB4);
+      hidden.set_collation_type(CS_TYPE_UTF8MB4_GENERAL_CI);
+    }
+    hidden.add_column_flag(defs[i].flag_);
+    if (OB_FAIL(databuff_printf(name_buf, OB_MAX_COLUMN_NAME_LENGTH, npos, "%s_%.*s",
+        defs[i].prefix_, ai_name.length(), ai_name.ptr()))) {
+    } else if (OB_FAIL(hidden.set_column_name(name_buf))) {
+    } else if (OB_FAIL(stmt.add_column(hidden))) {
+    }
   }
   return ret;
 }

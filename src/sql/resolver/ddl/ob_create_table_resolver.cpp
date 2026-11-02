@@ -137,6 +137,331 @@ int ObCreateTableResolver::add_hidden_tablet_seq_col()
   return ret;
 }
 
+static int collect_ai_column_refs(const ParseNode *n, ObIArray<ObString> &refs)
+{
+  int ret = OB_SUCCESS;
+  if (OB_ISNULL(n)) {
+    // do nothing
+  } else if (T_COLUMN_REF == n->type_) {
+    const ParseNode *c = (n->num_child_ >= 3) ? n->children_[2] : NULL;
+    if (OB_NOT_NULL(c)) {
+      ObString name(c->str_len_, c->str_value_);
+      if (!name.empty()) {
+        ret = refs.push_back(name);
+      }
+    }
+  } else if (T_IDENT == n->type_) {
+    ObString name(n->str_len_, n->str_value_);
+    if (!name.empty()) {
+      ret = refs.push_back(name);
+    }
+  } else {
+    for (int64_t i = 0; OB_SUCC(ret) && i < n->num_child_; ++i) {
+      if (OB_FAIL(collect_ai_column_refs(n->children_[i], refs))) {
+      }
+    }
+  }
+  return ret;
+}
+
+static int get_ai_vector_dim(const ObColumnSchemaV2 &col, int64_t &dim)
+{
+  int ret = OB_SUCCESS;
+  dim = 0;
+  const ObIArray<ObString> &info = col.get_extended_type_info();
+  if (info.count() > 0) {
+    const ObString &s = info.at(0);
+    const char *p = s.ptr();
+    const int64_t len = s.length();
+    int64_t i = 0;
+    while (i < len && p[i] != '(') {
+      ++i;
+    }
+    if (i < len) {
+      int64_t v = 0;
+      ++i;
+      while (i < len && p[i] >= '0' && p[i] <= '9') {
+        v = v * 10 + (p[i] - '0');
+        ++i;
+      }
+      dim = v;
+    }
+  }
+  return ret;
+}
+
+static bool ob_ai_str_contains(const ObString &hay, const ObString &needle)
+{
+  bool found = false;
+  if (needle.length() > 0 && hay.length() >= needle.length()) {
+    for (int64_t i = 0; !found && i + needle.length() <= hay.length(); ++i) {
+      if (0 == MEMCMP(hay.ptr() + i, needle.ptr(), needle.length())) {
+        found = true;
+      }
+    }
+  }
+  return found;
+}
+
+int ObCreateTableResolver::add_ai_column_hidden_cols(
+    const ObColumnSchemaV2 &ai_col,
+    const ParseNode *ai_spec,
+    ObTableSchema &table_schema)
+{
+  int ret = OB_SUCCESS;
+  ObString func_name;
+  ObString model_name;
+  ObString expr_text;
+  ObString sync_mode;
+  int64_t max_retries = 0;
+  int64_t result_type = 2; // 0 = json, 1 = numeric, 2 = other
+  char norm_buf[4096] = {'\0'};
+  int64_t norm_pos = 0;
+  char spec_buf[4096] = {'\0'};
+  int64_t spec_pos = 0;
+  if (ai_col.is_json()) {
+    result_type = 0;
+  } else if (ai_col.get_meta_type().is_integer_type() || ai_col.get_meta_type().is_numeric_type()) {
+    result_type = 1;
+  }
+  if (ai_spec != NULL) {
+    const ParseNode *expr_node = ai_spec->children_[0];
+    const ParseNode *opt_list = ai_spec->children_[1];
+    if (expr_node != NULL) {
+      expr_text.assign_ptr(expr_node->str_value_, expr_node->str_len_);
+      if (T_FUN_SYS == expr_node->type_ && expr_node->num_child_ >= 2) {
+        const ParseNode *name_node = expr_node->children_[0];
+        const ParseNode *params = expr_node->children_[1];
+        if (name_node != NULL) {
+          func_name.assign_ptr(name_node->str_value_, name_node->str_len_);
+        }
+        if (params != NULL && params->num_child_ >= 1 && params->children_[0] != NULL) {
+          const ParseNode *m = params->children_[0];
+          model_name.assign_ptr(m->str_value_, m->str_len_);
+        }
+      }
+    }
+    const ParseNode *opt = (opt_list != NULL && opt_list->num_child_ >= 1) ? opt_list->children_[0] : NULL;
+    while (OB_SUCC(ret) && opt != NULL) {
+      const ParseNode *cur = opt;
+      if (T_LINK_NODE == opt->type_) {
+        cur = opt->children_[1];
+        opt = opt->children_[0];
+      } else {
+        opt = NULL;
+      }
+      if (cur != NULL && T_AI_COLUMN_OPTION == cur->type_ && cur->num_child_ >= 2) {
+        const ParseNode *key = cur->children_[0];
+        const ParseNode *val = cur->children_[1];
+        if (key != NULL && val != NULL) {
+          ObString key_str(key->str_len_, key->str_value_);
+          if (0 == key_str.case_compare("sync_mode")) {
+            sync_mode.assign_ptr(val->str_value_, val->str_len_);
+          } else if (0 == key_str.case_compare("max_retries")) {
+            max_retries = val->value_;
+          }
+        }
+      }
+    }
+  }
+  if (OB_SUCC(ret) && !expr_text.empty()) {
+    for (int64_t i = 0; OB_SUCC(ret) && i < table_schema.get_column_count(); ++i) {
+      const ObColumnSchemaV2 *c = table_schema.get_column_schema_by_idx(i);
+      if (c != NULL
+          && 0 != (c->get_column_flags() & AI_RESULT_COLUMN_FLAG)
+          && c->get_column_id() != ai_col.get_column_id()
+          && ob_ai_str_contains(expr_text, c->get_column_name_str())) {
+        ret = OB_NOT_SUPPORTED;
+        SQL_RESV_LOG(WARN, "ai column can not depend on another ai column",
+                     K(c->get_column_name_str()));
+      }
+    }
+  }
+  if (OB_SUCC(ret) && ai_spec != NULL && ai_spec->children_[0] != NULL) {
+    const ParseNode *chk_expr = ai_spec->children_[0];
+    ObSEArray<ObString, 4> refs;
+    if (OB_FAIL(collect_ai_column_refs(chk_expr, refs))) {
+    }
+    for (int64_t k = 0; OB_SUCC(ret) && k < refs.count(); ++k) {
+      const ObColumnSchemaV2 *ref_col = table_schema.get_column_schema(refs.at(k));
+      if (ref_col != NULL && 0 != (ref_col->get_column_flags() & AI_RESULT_COLUMN_FLAG)) {
+        ret = OB_NOT_SUPPORTED;
+        SQL_RESV_LOG(WARN, "ai column can not depend on another ai column", K(refs.at(k)));
+      }
+    }
+    if (OB_SUCC(ret) && !func_name.empty() && 0 == func_name.case_compare("ai_embed")) {
+      const ParseNode *params = (chk_expr->num_child_ >= 2) ? chk_expr->children_[1] : NULL;
+      if (params != NULL && params->num_child_ >= 3 && params->children_[2] != NULL) {
+        int64_t expect_dim = 0;
+        const int64_t got_dim = params->children_[2]->value_;
+        if (OB_FAIL(get_ai_vector_dim(ai_col, expect_dim))) {
+        } else if (expect_dim > 0 && expect_dim != got_dim) {
+          ret = OB_ERR_INVALID_VECTOR_DIM;
+          LOG_USER_ERROR(OB_ERR_INVALID_VECTOR_DIM,
+                         static_cast<uint32_t>(expect_dim), static_cast<uint32_t>(got_dim));
+        }
+      }
+    }
+  }
+  if (OB_SUCC(ret)) {
+    if (0 == result_type) {
+      ret = databuff_printf(norm_buf, static_cast<int64_t>(sizeof(norm_buf)), norm_pos,
+                            "%.*s Return exactly one valid JSON value",
+                            expr_text.length(), expr_text.ptr());
+    } else if (1 == result_type) {
+      ret = databuff_printf(norm_buf, static_cast<int64_t>(sizeof(norm_buf)), norm_pos,
+                            "%.*s Return exactly one base-10 integer value",
+                            expr_text.length(), expr_text.ptr());
+    } else {
+      ret = databuff_printf(norm_buf, static_cast<int64_t>(sizeof(norm_buf)), norm_pos,
+                            "%.*s", expr_text.length(), expr_text.ptr());
+    }
+  }
+  char prompt_buf[2048] = {'\0'};
+  int64_t prompt_pos = 0;
+  if (OB_SUCC(ret) && !expr_text.empty()) {
+    const char *p = expr_text.ptr();
+    const int64_t len = expr_text.length();
+    int64_t lp = -1;
+    for (int64_t i = 0; i < len; ++i) {
+      if (p[i] == '(') {
+        lp = i;
+        break;
+      }
+    }
+    if (lp >= 0) {
+      int64_t depth = 0;
+      int64_t commas[8];
+      int64_t ccnt = 0;
+      int64_t rp = -1;
+      for (int64_t i = lp; i < len; ++i) {
+        const char c = p[i];
+        if (c == '(') {
+          ++depth;
+        } else if (c == ')') {
+          --depth;
+          if (0 == depth) {
+            rp = i;
+            break;
+          }
+        } else if (c == ',' && 1 == depth && ccnt < 8) {
+          commas[ccnt++] = i;
+        }
+      }
+      if (rp > lp && ccnt >= 1) {
+        int64_t astart = commas[0] + 1;
+        int64_t aend = (ccnt >= 2) ? commas[1] : rp;
+        while (astart < aend && (p[astart] == ' ' || p[astart] == '\t')) {
+          ++astart;
+        }
+        while (aend > astart && (p[aend - 1] == ' ' || p[aend - 1] == '\t')) {
+          --aend;
+        }
+        prompt_pos = static_cast<int64_t>(aend - astart);
+        if (prompt_pos > static_cast<int64_t>(sizeof(prompt_buf)) - 1) {
+          prompt_pos = static_cast<int64_t>(sizeof(prompt_buf)) - 1;
+        }
+        if (prompt_pos > 0) {
+          MEMCPY(prompt_buf, p + astart, prompt_pos);
+        }
+      }
+    }
+  }
+  char deps_buf[2048] = {'\0'};
+  int64_t deps_pos = 0;
+  if (OB_SUCC(ret) && ai_spec != NULL && ai_spec->children_[0] != NULL) {
+    ObSEArray<ObString, 8> dep_refs;
+    if (OB_FAIL(collect_ai_column_refs(ai_spec->children_[0], dep_refs))) {
+    }
+    for (int64_t k = 0; OB_SUCC(ret) && k < dep_refs.count(); ++k) {
+      const ObColumnSchemaV2 *ref_col = table_schema.get_column_schema(dep_refs.at(k));
+      if (ref_col != NULL && 0 == (ref_col->get_column_flags() & AI_RESULT_COLUMN_FLAG)) {
+        const ObString &rn = ref_col->get_column_name_str();
+        if (deps_pos > 0) {
+          // check duplicate already written
+          bool dup = false;
+          int64_t start = 0;
+          for (int64_t q = 0; !dup && q <= deps_pos; ++q) {
+            if (q == deps_pos || deps_buf[q] == ',') {
+              if (q - start == rn.length() && 0 == MEMCMP(deps_buf + start, rn.ptr(), rn.length())) {
+                dup = true;
+              }
+              start = q + 1;
+            }
+          }
+          if (dup) {
+            continue;
+          }
+        }
+        if (deps_pos > 0 && OB_FAIL(databuff_printf(deps_buf, sizeof(deps_buf), deps_pos, ","))) {
+        } else if (OB_FAIL(databuff_printf(deps_buf, sizeof(deps_buf), deps_pos, "%.*s",
+                   rn.length(), rn.ptr()))) {
+        }
+      }
+    }
+  }
+  if (OB_SUCC(ret)) {
+    ret = databuff_printf(spec_buf, static_cast<int64_t>(sizeof(spec_buf)), spec_pos,
+                          "%.*s\n%.*s\n%ld\n%.*s\n%.*s\n%ld\n%.*s\n%.*s\n%.*s",
+                          model_name.length(), model_name.ptr(),
+                          sync_mode.length(), sync_mode.ptr(),
+                          max_retries,
+                          func_name.length(), func_name.ptr(),
+                          static_cast<int32_t>(norm_pos), norm_buf,
+                          result_type,
+                          static_cast<int32_t>(deps_pos), deps_buf,
+                          expr_text.length(), expr_text.ptr(),
+                          static_cast<int32_t>(prompt_pos), prompt_buf);
+  }
+  struct AiHiddenDef {
+    const char *prefix_;
+    int64_t flag_;
+    ObObjType type_;
+    int64_t length_;
+  };
+  const AiHiddenDef defs[3] = {
+    { OB_AI_STATE_COLUMN_NAME_PREFIX, AI_STATE_COLUMN_FLAG, ObTinyIntType, 0 },
+    { OB_AI_REQUEST_COLUMN_NAME_PREFIX, AI_REQUEST_COLUMN_FLAG, ObVarcharType, 512 },
+    { OB_AI_RESULT_SPEC_COLUMN_NAME_PREFIX, AI_RESULT_SPEC_COLUMN_FLAG, ObVarcharType, 4096 }
+  };
+  const ObString &ai_name = ai_col.get_column_name_str();
+  for (int64_t i = 0; OB_SUCC(ret) && i < 3; ++i) {
+    char col_name_buf[OB_MAX_COLUMN_NAME_LENGTH] = {'\0'};
+    int64_t name_pos = 0;
+    if (OB_FAIL(databuff_printf(col_name_buf, OB_MAX_COLUMN_NAME_LENGTH, name_pos,
+                                "%s_%.*s", defs[i].prefix_, ai_name.length(), ai_name.ptr()))) {
+      SQL_RESV_LOG(WARN, "fail to build ai hidden column name", K(ret));
+    } else {
+      ObColumnSchemaV2 hidden_col;
+      hidden_col.set_table_id(table_schema.get_table_id());
+      hidden_col.set_column_id(ai_col.get_column_id() + 1 + i);
+      hidden_col.set_is_hidden(true);
+      hidden_col.set_nullable(true);
+      hidden_col.set_data_type(defs[i].type_);
+      if (defs[i].length_ > 0) {
+        hidden_col.set_data_length(defs[i].length_);
+      }
+      if (defs[i].length_ > 0) {
+        hidden_col.set_charset_type(CHARSET_UTF8MB4);
+        hidden_col.set_collation_type(CS_TYPE_UTF8MB4_GENERAL_CI);
+      } else {
+        hidden_col.set_collation_type(CS_TYPE_BINARY);
+      }
+      hidden_col.set_prev_column_id(UINT64_MAX);
+      hidden_col.set_next_column_id(UINT64_MAX);
+      hidden_col.add_column_flag(defs[i].flag_);
+      if (OB_FAIL(hidden_col.set_column_name(col_name_buf))) {
+        SQL_RESV_LOG(WARN, "fail to set ai hidden column name", K(ret), K(col_name_buf));
+      } else if (2 == i && OB_FAIL(hidden_col.set_comment(ObString(static_cast<int32_t>(spec_pos), spec_buf)))) {
+        SQL_RESV_LOG(WARN, "fail to set ai result spec", K(ret), K(col_name_buf));
+      } else if (OB_FAIL(table_schema.add_column(hidden_col))) {
+        SQL_RESV_LOG(WARN, "fail to add ai hidden column", K(ret), K(col_name_buf));
+      }
+    }
+  }
+  return ret;
+}
+
 // Set additional information for the temporary table
 int ObCreateTableResolver::set_temp_table_info(ObTableSchema &table_schema, ParseNode *commit_option_node)
 {
@@ -661,6 +986,15 @@ int ObCreateTableResolver::resolve_table_elements(const ParseNode *node,
         } else {
           // column id set by user sql such as "c1 int comment 'manual' id 17"
         }
+        // Reserve ids for the hidden columns of an AI column so that they stay
+        // consecutive right after the result column (result+1/2/3). This keeps
+        // column ids monotonically increasing in the schema and preserves the
+        // column_id + 3 spec lookup used by DML/worker.
+        if (OB_SUCC(ret) && AI_COLUMN_DEFINITION_NUM_CHILD == element->num_child_) {
+          gen_column_id();
+          gen_column_id();
+          gen_column_id();
+        }
         if (OB_FAIL(ret)) {
         } else if (OB_FAIL(resolve_column_name(column, element))) {
         } else {
@@ -825,6 +1159,9 @@ int ObCreateTableResolver::resolve_table_elements(const ParseNode *node,
             } else if (OB_ISNULL(tmp_col = table_schema.get_column_schema(column.get_column_id()))) {
               ret = OB_ERR_UNEXPECTED;
               LOG_WARN("get column schema failed", K(column));
+            } else if (AI_COLUMN_DEFINITION_NUM_CHILD == element->num_child_
+                       && OB_FAIL(add_ai_column_hidden_cols(column, element->children_[2], table_schema))) {
+              LOG_WARN("fail to add ai column hidden cols", K(ret), K(column));
             } else {
               ObColumnNameHashWrapper name_key(tmp_col->get_column_name_str());
               if (OB_FAIL(column_name_set_.set_refactored(name_key))) {

@@ -326,6 +326,8 @@ private:
       ObDMLSqlSplicer &all_table_dml,
       const bool is_history = false);
   int batch_add_table_for_create_table(common::ObISQLClient &sql_client, const ObIArray<ObTableSchema> &tables);
+  int insert_ai_column_metas(common::ObISQLClient &sql_client, const ObTableSchema &table, const uint64_t only_column_id = 0);
+  int insert_ai_column_metas_for_tables(common::ObISQLClient &sql_client, const common::ObIArray<ObTableSchema> &tables);
   int delete_from_all_table(common::ObISQLClient &sql_client,
                             const uint64_t table_id);
   int delete_from_all_table_stat(common::ObISQLClient &sql_client,
