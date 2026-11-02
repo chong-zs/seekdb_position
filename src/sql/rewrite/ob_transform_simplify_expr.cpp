@@ -104,6 +104,13 @@ int ObTransformSimplifyExpr::transform_one_stmt(common::ObIArray<ObParentDMLStmt
       OPT_TRACE("remove dummy exprs:", is_happened);
     }
   }
+  if (OB_SUCC(ret)) {
+    if (OB_FAIL(simplify_arith_identity(stmt, is_happened))) {
+    } else {
+      trans_happened |= is_happened;
+      OPT_TRACE("simplify arith identity:", is_happened);
+    }
+  }
   if (OB_SUCC(ret)){
     if (OB_FAIL(convert_nvl_predicate(stmt, is_happened))){
     } else {
@@ -717,6 +724,116 @@ int ObTransformSimplifyExpr::remove_dummy_exprs(ObDMLStmt *stmt, bool &trans_hap
       if (OB_FAIL(append(ctx_->expr_constraints_, constraints))) {
       } else {
         trans_happened = true;
+      }
+    }
+  }
+  return ret;
+}
+
+static bool is_int_const_value(const ObRawExpr *expr, const int64_t expected)
+{
+  bool bret = false;
+  const ObRawExpr *cur = expr;
+  while (OB_NOT_NULL(cur) && T_FUN_SYS_CAST == cur->get_expr_type() && 1 == cur->get_param_count()) {
+    cur = cur->get_param_expr(0);
+  }
+  if (OB_NOT_NULL(cur) && cur->is_const_raw_expr()) {
+    // The integer literal may use an internal compact representation whose
+    // ObObjType is none of integer/number/decimal-int; get_int() is still the
+    // authoritative accessor for these small integer literals.
+    const ObObj &value = static_cast<const ObConstRawExpr *>(cur)->get_value();
+    bret = (value.get_int() == expected);
+  }
+  return bret;
+}
+
+int ObTransformSimplifyExpr::simplify_arith_identity(ObDMLStmt *stmt, bool &trans_happened)
+{
+  int ret = OB_SUCCESS;
+  trans_happened = false;
+  if (OB_ISNULL(stmt)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else {
+    ObIArray<ObRawExpr *> &conditions = stmt->get_condition_exprs();
+    for (int64_t i = 0; OB_SUCC(ret) && i < conditions.count(); ++i) {
+      bool happened = false;
+      if (OB_FAIL(simplify_arith_identity_in_expr(conditions.at(i), happened))) {
+      } else if (happened) {
+        trans_happened = true;
+      }
+    }
+  }
+  return ret;
+}
+
+int ObTransformSimplifyExpr::simplify_arith_identity_in_expr(ObRawExpr *&expr, bool &trans_happened)
+{
+  int ret = OB_SUCCESS;
+  trans_happened = false;
+  if (OB_ISNULL(expr)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else {
+    const ObItemType op_type = expr->get_expr_type();
+    for (int64_t i = 0; OB_SUCC(ret) && i < expr->get_param_count(); ++i) {
+      ObRawExpr *child = expr->get_param_expr(i);
+      bool child_happened = false;
+      if (OB_FAIL(simplify_arith_identity_in_expr(child, child_happened))) {
+      } else if (child_happened) {
+        expr->get_param_expr(i) = child;
+        trans_happened = true;
+      }
+    }
+    if (OB_SUCC(ret)
+        && (T_OP_ADD == op_type || T_OP_MINUS == op_type
+            || T_OP_MUL == op_type || T_OP_DIV == op_type)
+        && 2 == expr->get_param_count()) {
+      ObRawExpr *left = expr->get_param_expr(0);
+      ObRawExpr *right = expr->get_param_expr(1);
+      ObRawExpr *keep = NULL;
+      if (OB_NOT_NULL(left) && OB_NOT_NULL(right)) {
+        ObString rt_name = "n/a";
+        int64_t r_obj_type = -1;
+        int64_t r_obj_int = -999;
+        bool r_is_cr = right->is_const_raw_expr();
+        if (r_is_cr) {
+          const ObObj &rv = static_cast<const ObConstRawExpr *>(right)->get_value();
+          r_obj_type = static_cast<int64_t>(rv.get_type());
+          r_obj_int = rv.get_int();
+        }
+        LOG_ERROR("ARITH_DBG3", K(op_type), "lt", left->get_expr_type(),
+            "rt", right->get_expr_type(), "rc", r_is_cr,
+            "rvt", r_obj_type, "rvi", r_obj_int,
+            "r0", is_int_const_value(right, 0), "r1", is_int_const_value(right, 1));
+      }
+      if (OB_ISNULL(left) || OB_ISNULL(right)) {
+        ret = OB_ERR_UNEXPECTED;
+      } else if (T_OP_ADD == op_type) {
+        if (is_int_const_value(right, 0)) {
+          keep = left;
+        } else if (is_int_const_value(left, 0)) {
+          keep = right;
+        }
+      } else if (T_OP_MINUS == op_type) {
+        if (is_int_const_value(right, 0)) {
+          keep = left;
+        }
+      } else if (T_OP_MUL == op_type) {
+        if (is_int_const_value(right, 1)) {
+          keep = left;
+        } else if (is_int_const_value(left, 1)) {
+          keep = right;
+        }
+      } else if (is_int_const_value(right, 1)) { // T_OP_DIV
+        keep = left;
+      }
+      if (OB_SUCC(ret) && OB_NOT_NULL(keep) && keep != expr) {
+        const ObRawExprResType &keep_type = keep->get_result_type();
+        const ObRawExprResType &expr_type = expr->get_result_type();
+        if (keep_type.is_numeric_type()
+            && !keep->has_flag(CNT_SUB_QUERY)) {
+          expr = keep;
+          trans_happened = true;
+        }
       }
     }
   }
