@@ -45,6 +45,10 @@ protected:
   virtual int pre_process(); // should set partition_cnt_, among other things
   virtual int init_chunk_stores();
   virtual int fill_chunk_stores();
+  int aggregate_posting_row(
+      const ObDatum &id_datum,
+      const ObDatum *relevance_datum,
+      const bool need_relevance);
   virtual int load_next_hash_map();
   virtual int project_results(const int64_t safe_capacity, int64_t &count);
   virtual int update_dim_iter(const int64_t dim_idx); // should return OB_ITER_END if no more dimensions

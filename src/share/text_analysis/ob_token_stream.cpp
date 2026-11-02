@@ -24,6 +24,11 @@ namespace oceanbase
 namespace share
 {
 
+static inline bool ascii_is_alnum(const unsigned char c)
+{
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
 ObTextTokenizer::ObTextTokenizer()
   : ObITokenStream(),
     input_doc_(nullptr),
@@ -136,10 +141,14 @@ int ObTextWhitespaceTokenizer::get_next(ObDatum &next_token, int64_t &token_freq
 
 bool ObTextWhitespaceTokenizer::found_delimiter()
 {
-  bool found = false;
+  const unsigned char c = static_cast<unsigned char>(*(input_doc_->ptr_ + trav_pos_));
+  if (c < 0x80) {
+    // For ASCII, isspace/iscntrl/ispunct together are exactly the complement of
+    // isalnum. Use the cheaper classification.
+    return !ascii_is_alnum(c);
+  }
   const char *curr_char = input_doc_->ptr_ + trav_pos_;
-  found = ob_isspace(cs_, *curr_char) || ob_iscntrl(cs_, *curr_char) || ob_ispunct(cs_, *curr_char);
-  return found;
+  return ob_isspace(cs_, *curr_char) || ob_iscntrl(cs_, *curr_char) || ob_ispunct(cs_, *curr_char);
 }
 
 ObTokenNormalizer::ObTokenNormalizer()
@@ -262,7 +271,8 @@ int ObBasicEnglishNormalizer::get_next(ObDatum &next_token, int64_t &token_freq)
         uint32_t last_alnum_pos = raw_token_len - 1;
         for (uint32_t i = 0; i < raw_token_len; ++i) {
           const char *character = token + i;
-          if (ob_isalnum(cs_, *character)) {
+          const unsigned char uc = static_cast<unsigned char>(*character);
+          if (uc < 0x80 ? ascii_is_alnum(uc) : ob_isalnum(cs_, *character)) {
             first_alnum_pos = i;
             found_alnum = true;
             break;
@@ -271,7 +281,8 @@ int ObBasicEnglishNormalizer::get_next(ObDatum &next_token, int64_t &token_freq)
 
         for (int32_t i = raw_token_len - 1; 0 <= i && i < raw_token_len && i >= first_alnum_pos; --i) {
           const char *character = token + i;
-          if (ob_isalnum(cs_, *character)) {
+          const unsigned char uc = static_cast<unsigned char>(*character);
+          if (uc < 0x80 ? ascii_is_alnum(uc) : ob_isalnum(cs_, *character)) {
             last_alnum_pos = i;
             found_alnum = true;
             break;
@@ -293,11 +304,32 @@ int ObBasicEnglishNormalizer::get_next(ObDatum &next_token, int64_t &token_freq)
     } else if (OB_UNLIKELY(!found_alnum)) {
       ret = OB_ERR_UNEXPECTED;
     } else {
-      ObString norm_alnum_token(norm_token_len, norm_token_ptr);
-      ObString norm_lower_token;
-      if (OB_FAIL(ObCharset::tolower(cs_, norm_alnum_token, norm_lower_token, norm_allocator_))) {
+      bool ascii_only = true;
+      for (uint32_t i = 0; i < norm_token_len; ++i) {
+        if (OB_UNLIKELY(static_cast<unsigned char>(norm_token_ptr[i]) >= 0x80)) {
+          ascii_only = false;
+          break;
+        }
+      }
+      if (ascii_only) {
+        // ASCII fast path: avoid per-character unicode decode/encode in tolower.
+        char *buf = static_cast<char *>(norm_allocator_.alloc(norm_token_len));
+        if (OB_ISNULL(buf)) {
+          ret = OB_ALLOCATE_MEMORY_FAILED;
+        } else {
+          for (uint32_t i = 0; i < norm_token_len; ++i) {
+            const char c = norm_token_ptr[i];
+            buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+          }
+          next_token.set_string(buf, norm_token_len);
+        }
       } else {
-        next_token.set_string(norm_lower_token);
+        ObString norm_alnum_token(norm_token_len, norm_token_ptr);
+        ObString norm_lower_token;
+        if (OB_FAIL(ObCharset::tolower(cs_, norm_alnum_token, norm_lower_token, norm_allocator_))) {
+        } else {
+          next_token.set_string(norm_lower_token);
+        }
       }
     }
   }

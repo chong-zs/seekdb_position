@@ -74,14 +74,26 @@ void ObStopWordChecker::destroy()
 int ObStopWordChecker::check_stopword(const ObFTWord &word, bool &is_stopword)
 {
   int ret = OB_SUCCESS;
-  
-  
-  common::ObArenaAllocator allocator(lib::ObMemAttr("ChkStopWord"));
+  is_stopword = false;
   if (OB_UNLIKELY(!inited_)) {
     ret = OB_NOT_INIT;
   } else if (OB_UNLIKELY(word.empty())) {
     ret = OB_INVALID_ARGUMENT;
+  } else if (word.get_collation_type() == stopword_type_.get_collation_type()) {
+    // Fast path: collation matches the stopword table, compare directly without
+    // charset conversion or a per-call arena allocation.
+    ret = stopword_set_.exist_refactored(word);
+    if (OB_HASH_NOT_EXIST == ret) {
+      is_stopword = false;
+      ret = OB_SUCCESS;
+    } else if (OB_HASH_EXIST == ret) {
+      is_stopword = true;
+      ret = OB_SUCCESS;
+    } else if (OB_SUCC(ret)) {
+      ret = OB_ERR_UNEXPECTED;
+    }
   } else {
+    common::ObArenaAllocator allocator(lib::ObMemAttr("ChkStopWord"));
     common::ObString cmp_str;
     // do nothing set out with in if type is the same.
     if (OB_FAIL(common::ObCharset::charset_convert(
@@ -163,19 +175,55 @@ int ObAddWord::casedown_word(const ObFTWord &src, ObFTWord &dst)
   int ret = OB_SUCCESS;
   if (OB_UNLIKELY(src.empty())) {
     ret = OB_INVALID_ARGUMENT;
-  } else if (flag_.casedown()) {
-    ObString dst_str;
-    if (OB_FAIL(ObCharset::tolower(
-                    word_meta_.get_collation_type(),
-                    src.get_word().get_string(),
-                    dst_str,
-                    allocator_))) {
-    } else {
-      ObFTWord tmp(dst_str.length(), dst_str.ptr(), word_meta_);
-      dst = tmp;
-    }
-  } else {
+  } else if (!flag_.casedown()) {
     dst = src;
+  } else {
+    const ObString src_str = src.get_word().get_string();
+    const char *ptr = src_str.ptr();
+    const int64_t len = src_str.length();
+    bool all_ascii = true;
+    bool has_upper = false;
+    for (int64_t i = 0; i < len; ++i) {
+      const unsigned char c = static_cast<unsigned char>(ptr[i]);
+      if (OB_UNLIKELY(c >= 0x80)) {
+        all_ascii = false;
+        break;
+      } else if (c >= 'A' && c <= 'Z') {
+        has_upper = true;
+      }
+    }
+
+    if (all_ascii && !has_upper) {
+      // Nothing to fold, reuse the source buffer (kept alive during parsing).
+      dst = src;
+    } else if (all_ascii
+               && CHARSET_UTF8MB4
+                      == ObCharset::charset_type_by_coll(word_meta_.get_collation_type())) {
+      // ASCII fast path: avoid the per-character unicode decode/encode in
+      // ObCharset::tolower for the common case.
+      char *buf = static_cast<char *>(allocator_.alloc(len));
+      if (OB_ISNULL(buf)) {
+        ret = OB_ALLOCATE_MEMORY_FAILED;
+      } else {
+        for (int64_t i = 0; i < len; ++i) {
+          const char c = ptr[i];
+          buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+        }
+        ObFTWord tmp(len, buf, word_meta_);
+        dst = tmp;
+      }
+    } else {
+      ObString dst_str;
+      if (OB_FAIL(ObCharset::tolower(
+                      word_meta_.get_collation_type(),
+                      src_str,
+                      dst_str,
+                      allocator_))) {
+      } else {
+        ObFTWord tmp(dst_str.length(), dst_str.ptr(), word_meta_);
+        dst = tmp;
+      }
+    }
   }
   return ret;
 }

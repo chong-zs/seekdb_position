@@ -184,37 +184,20 @@ int ObSRTaaTIterImpl::init_chunk_stores()
   } else if (OB_UNLIKELY(partition_cnt_ <= 0)) {
     ret = OB_ERR_UNEXPECTED;
   } else {
+    // Direct-aggregation mode: the per-partition hash maps are the only
+    // intermediate structure.  We no longer materialize matched posting rows
+    // into spill row stores and read them back, which removes a full write+read
+    // round trip over every matched posting row.
     void *buf = nullptr;
-    int64_t capacity = iter_param_->max_batch_size_;
     OB_ASSERT(nullptr == hash_maps_ && nullptr == datum_stores_ && nullptr == datum_store_iters_
       && nullptr == skips_); // TODO: to be deleted
-    if (OB_FAIL(ret)) {
-    } else if (OB_ISNULL(buf = iter_allocator_->alloc(sizeof(ObSRTaaTHashMap *) * partition_cnt_))) {
+    if (OB_ISNULL(buf = iter_allocator_->alloc(sizeof(ObSRTaaTHashMap *) * partition_cnt_))) {
       ret = OB_ALLOCATE_MEMORY_FAILED;
     } else {
       hash_maps_ = static_cast<ObSRTaaTHashMap **>(buf);
     }
-    if (OB_FAIL(ret)) {
-    } else if (OB_ISNULL(buf = iter_allocator_->alloc(sizeof(query::ObSpillRowStore *) * partition_cnt_))) {
-      ret = OB_ALLOCATE_MEMORY_FAILED;
-    } else {
-      datum_stores_ = static_cast<query::ObSpillRowStore **>(buf);
-    }
-    if (OB_FAIL(ret)) {
-    } else if (OB_ISNULL(buf = iter_allocator_->alloc(sizeof(query::ObSpillRowStoreIterator *) * partition_cnt_))) {
-      ret = OB_ALLOCATE_MEMORY_FAILED;
-    } else {
-      datum_store_iters_ = static_cast<query::ObSpillRowStoreIterator **>(buf);
-    }
-    if (OB_FAIL(ret) || !iter_param_->id_proj_expr_->is_batch_result()) {
-    } else if (OB_ISNULL(buf = iter_allocator_->alloc(sizeof(sql::ObBitVector *) * partition_cnt_))) {
-      ret = OB_ALLOCATE_MEMORY_FAILED;
-    } else {
-      skips_ = static_cast<sql::ObBitVector **>(buf);
-    }
     for (int64_t i = 0; OB_SUCC(ret) && i < partition_cnt_; ++i) {
-      if (OB_FAIL(ret)) {
-      } else if (OB_ISNULL(buf = iter_allocator_->alloc(sizeof(ObSRTaaTHashMap)))) {
+      if (OB_ISNULL(buf = iter_allocator_->alloc(sizeof(ObSRTaaTHashMap)))) {
         ret = OB_ALLOCATE_MEMORY_FAILED;
       } else {
         ObSRTaaTHashMap *hash_map = new (buf) ObSRTaaTHashMap();
@@ -222,22 +205,6 @@ int ObSRTaaTIterImpl::init_chunk_stores()
         } else {
           hash_maps_[i] = hash_map;
         }
-      }
-      if (OB_FAIL(ret)) {
-      } else if (OB_FAIL(query::create_spill_row_store(
-          *iter_allocator_, datum_stores_[i]))) {
-      }
-      if (OB_FAIL(ret)) {
-      } else if (OB_FAIL(query::create_spill_row_store_iterator(
-          *iter_allocator_, datum_store_iters_[i]))) {
-      }
-      if (OB_FAIL(ret) || !iter_param_->id_proj_expr_->is_batch_result()) {
-      } else if (OB_ISNULL(buf = iter_allocator_->alloc(sql::ObBitVector::memory_size(capacity)))) {
-        ret = OB_ALLOCATE_MEMORY_FAILED;
-      } else {
-        sql::ObBitVector *skip = sql::to_bit_vector(buf);
-        skip->init(capacity);
-        skips_[i] = skip;
       }
     }
     if (OB_SUCC(ret)) {
@@ -255,18 +222,14 @@ int ObSRTaaTIterImpl::fill_chunk_stores()
   } else if (OB_UNLIKELY(are_chunk_stores_filled_)) {
     ret = OB_ERR_UNEXPECTED;
   } else {
-    ObSEArray<ObExpr *, 2> exprs;
-    if (OB_FAIL(exprs.push_back(iter_param_->id_proj_expr_))) {
-    } else if (iter_param_->need_project_relevance()
-        && OB_FAIL(exprs.push_back(iter_param_->relevance_expr_))) {
-    }
     ObEvalCtx *eval_ctx = iter_param_->eval_ctx_;
     int64_t capacity = iter_param_->max_batch_size_;
-    int64_t total_count = 0;
+    ObExpr *id_expr = iter_param_->id_proj_expr_;
+    ObExpr *relevance_expr = iter_param_->relevance_expr_;
+    const bool need_relevance = iter_param_->need_project_relevance();
 
     for (int64_t dim_idx = 0; OB_SUCC(ret); ) {
-      int64_t subtotal_count = 0;
-      if (iter_param_->id_proj_expr_->is_batch_result()) {
+      if (id_expr->is_batch_result()) {
         // batched
         while (OB_SUCC(ret)) {
           int64_t count = 0;
@@ -276,32 +239,14 @@ int ObSRTaaTIterImpl::fill_chunk_stores()
               ret = OB_SUCCESS;
             }
           }
-          if (OB_SUCC(ret)) {
-            for (int64_t i = 0; i < partition_cnt_; ++i) {
-              skips_[i]->set_all(capacity);
-            }
-            for (int64_t i = 0; OB_SUCC(ret) && i < count; ++i) {
-              const ObDatum &id_datum = iter_param_->id_proj_expr_->locate_expr_datum(*eval_ctx, i);
-              if (OB_UNLIKELY(id_datum.is_null()) || OB_ISNULL(id_datum.ptr_)) {
-                ret = OB_ERR_UNEXPECTED;
-              } else {
-                uint64_t partition = murmurhash(id_datum.ptr_, id_datum.len_, 0) % partition_cnt_;
-                skips_[partition]->unset(i);
-              }
-            }
-            int64_t check_count = 0;
-            for (int64_t i = 0; OB_SUCC(ret) && i < partition_cnt_; ++i) {
-              int64_t stored_count = 0;
-              if (OB_FAIL(query::spill_row_store_add_batch(
-                  datum_stores_[i], exprs, *eval_ctx, *skips_[i], count,
-                  stored_count))) {
-              } else {
-                check_count += stored_count;
-                subtotal_count += stored_count;
-              }
-            }
-            if (OB_SUCC(ret) && count != check_count) {
+          for (int64_t i = 0; OB_SUCC(ret) && i < count; ++i) {
+            const ObDatum &id_datum = id_expr->locate_expr_datum(*eval_ctx, i);
+            if (OB_UNLIKELY(id_datum.is_null()) || OB_ISNULL(id_datum.ptr_)) {
               ret = OB_ERR_UNEXPECTED;
+            } else if (OB_FAIL(aggregate_posting_row(
+                           id_datum,
+                           need_relevance ? &relevance_expr->locate_expr_datum(*eval_ctx, i) : nullptr,
+                           need_relevance))) {
             }
           }
         }
@@ -312,16 +257,13 @@ int ObSRTaaTIterImpl::fill_chunk_stores()
             if (OB_UNLIKELY(OB_ITER_END != ret)) {
             }
           } else {
-            const ObDatum &id_datum = iter_param_->id_proj_expr_->locate_expr_datum(*eval_ctx);
+            const ObDatum &id_datum = id_expr->locate_expr_datum(*eval_ctx);
             if (OB_UNLIKELY(id_datum.is_null()) || OB_ISNULL(id_datum.ptr_)) {
               ret = OB_ERR_UNEXPECTED;
-            } else {
-              uint64_t partition = murmurhash(id_datum.ptr_, id_datum.len_, 0) % partition_cnt_;
-              if (OB_FAIL(query::spill_row_store_add_row(
-                  datum_stores_[partition], exprs, *eval_ctx))) {
-              } else {
-                ++subtotal_count;
-              }
+            } else if (OB_FAIL(aggregate_posting_row(
+                           id_datum,
+                           need_relevance ? &relevance_expr->locate_expr_datum(*eval_ctx) : nullptr,
+                           need_relevance))) {
             }
           }
         }
@@ -331,7 +273,6 @@ int ObSRTaaTIterImpl::fill_chunk_stores()
         ret = OB_SUCCESS;
       }
       if (OB_SUCC(ret)) {
-        total_count += subtotal_count;
         eval_ctx->reuse(eval_ctx->get_batch_size());
         if (OB_FAIL(update_dim_iter(++dim_idx))) {
           if (OB_ITER_END != ret) {
@@ -342,21 +283,44 @@ int ObSRTaaTIterImpl::fill_chunk_stores()
 
     if (OB_LIKELY(OB_ITER_END == ret)) {
       ret = OB_SUCCESS;
-      int64_t check_count = 0;
-      for (int64_t i = 0; OB_SUCC(ret) && i < partition_cnt_; ++i) {
-        if (OB_FAIL(query::init_spill_row_store_iterator(
-            datum_store_iters_[i], datum_stores_[i]))) {
-        } else {
-          check_count += query::spill_row_store_row_count(datum_stores_[i]);
-        }
-      }
-      if (OB_SUCC(ret) && OB_UNLIKELY(total_count != check_count)) {
-        ret = OB_ERR_UNEXPECTED;
-      }
     }
   }
   if (OB_SUCC(ret)) {
     are_chunk_stores_filled_ = true;
+  }
+  return ret;
+}
+
+int ObSRTaaTIterImpl::aggregate_posting_row(
+    const ObDatum &id_datum,
+    const ObDatum *relevance_datum,
+    const bool need_relevance)
+{
+  int ret = OB_SUCCESS;
+  ObDocIdExt id;
+  if (OB_UNLIKELY(id_datum.is_null()) || OB_ISNULL(id_datum.ptr_)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_FAIL(id.from_datum(id_datum))) {
+  } else {
+    uint64_t partition = murmurhash(id_datum.ptr_, id_datum.len_, 0) % partition_cnt_;
+    ObSRTaaTHashMap *map = hash_maps_[partition];
+    if (need_relevance) {
+      if (OB_ISNULL(relevance_datum)) {
+        ret = OB_ERR_UNEXPECTED;
+      } else {
+        const double cur_relevance = relevance_datum->get_double();
+        double last_relevance = 0.0;
+        if (OB_FAIL(map->get_refactored(id, last_relevance))) {
+          if (OB_UNLIKELY(OB_HASH_NOT_EXIST != ret)) {
+          } else if (OB_FAIL(map->set_refactored(id, cur_relevance, 1 /* overwrite */))) {
+          }
+        } else if (OB_FAIL(map->set_refactored(id, cur_relevance + last_relevance, 1 /* overwrite */))) {
+        }
+      }
+    } else {
+      if (OB_FAIL(map->set_refactored(id, 1.0, 1 /* overwrite */))) {
+      }
+    }
   }
   return ret;
 }
@@ -367,54 +331,11 @@ int ObSRTaaTIterImpl::load_next_hash_map()
   ++cur_map_idx_;
   if (cur_map_idx_ >= partition_cnt_) {
     ret = OB_ITER_END;
-  } else if (OB_UNLIKELY(hash_maps_[cur_map_idx_]->size() != 0)) {
-    ret = OB_ERR_UNEXPECTED;
   } else if (OB_ISNULL(iter_param_->id_proj_expr_)) {
     ret = OB_ERR_UNEXPECTED;
   } else {
-    ObSRTaaTHashMap *map = hash_maps_[cur_map_idx_];
-    query::ObSpillRowStoreIterator *store_iter = datum_store_iters_[cur_map_idx_];
-
-    ObSEArray<ObExpr *, 2> exprs;
-    if (OB_FAIL(exprs.push_back(iter_param_->id_proj_expr_))) {
-    } else if (iter_param_->need_project_relevance()
-        && OB_FAIL(exprs.push_back(iter_param_->relevance_expr_))) {
-    }
-    ObEvalCtx *eval_ctx = iter_param_->eval_ctx_;
-    ObEvalCtx::BatchInfoScopeGuard guard(*eval_ctx);
-    guard.set_batch_idx(0);
-
-    ObDocIdExt id;
-    double cur_relevance = 0.0;
-    double last_relevance = 0.0;
-    while (OB_SUCC(ret)) {
-      if (OB_FAIL(query::spill_row_store_next_row(
-          store_iter, *eval_ctx, exprs))) {
-        if (OB_UNLIKELY(OB_ITER_END != ret)) {
-        }
-      } else {
-        ObDatum &id_datum = iter_param_->id_proj_expr_->locate_expr_datum(*eval_ctx);
-        if (OB_FAIL(id.from_datum(id_datum))) {
-        } else if (iter_param_->need_project_relevance()) {
-          ObDatum &relevance_datum = iter_param_->relevance_expr_->locate_expr_datum(*eval_ctx);
-          cur_relevance = relevance_datum.get_double();
-          if (OB_FAIL(map->get_refactored(id, last_relevance))) {
-            if (OB_HASH_NOT_EXIST != ret) {
-            } else if (OB_FAIL(map->set_refactored(id, cur_relevance, 1 /* overwrite */))) {
-            }
-          } else if (OB_FAIL(map->set_refactored(id, cur_relevance + last_relevance, 1 /* overwrite */))) {
-          }
-        } else {
-          if (OB_FAIL(map->set_refactored(id, 1.0, 0 /* overwrite */))) {
-          }
-        }
-      }
-    }
-    if (OB_ITER_END == ret) {
-      ret = OB_SUCCESS;
-    }
-  }
-  if (OB_SUCC(ret)) {
+    // Maps were already populated by fill_chunk_stores(); only the position of
+    // the current partition iterator needs to be (re)initialized here.
     ObSRTaaTHashMap::iterator map_iter = hash_maps_[cur_map_idx_]->begin();
     void *buf = nullptr;
     if (nullptr != cur_map_iter_) {
