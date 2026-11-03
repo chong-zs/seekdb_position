@@ -38,6 +38,10 @@ public:
 
   int output_result(TokenizeContext &ctx);
 
+  // Release all resources so that this arbitrator can be reused for another
+  // document. Called between documents, never between batches of one document.
+  void destroy_for_reuse();
+
 private:
   int prepare(TokenizeContext &ctx);
 
@@ -62,6 +66,7 @@ private:
 private:
   ObArenaAllocator alloc_;
   hash::ObHashMap<int64_t, ObIKTokenChain *> chains_;
+  bool chains_inited_ = false;
 
 private:
   DISALLOW_COPY_AND_ASSIGN(ObIKArbitrator);

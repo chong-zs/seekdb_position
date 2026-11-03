@@ -31,7 +31,7 @@ class TokenizeContext
 {
 public:
   TokenizeContext(ObCollationType coll_type,
-                  ObIAllocator &allocator,
+                  ObIAllocator &list_alloc,
                   const char *fulltext,
                   int64_t fulltext_len,
                   bool is_smart);
@@ -39,6 +39,9 @@ public:
   ~TokenizeContext();
 
   int init();
+  // Rebind this context to a new document and rewind the cursor, so that the
+  // context (and its internal lists) can be reused across segment calls.
+  int reinit(const char *fulltext, const int64_t fulltext_len);
   int reset_resource();
 
   int get_next_token(const char *&word, int64_t &word_len, int64_t &offset, int64_t &char_cnt);
@@ -102,6 +105,10 @@ public:
   virtual ~ObIIKProcessor() {}
 
   int process(TokenizeContext &ctx);
+
+  // Clear all per-document states so that the processor can be reused for
+  // another document without re-allocation.
+  virtual void reset_state() = 0;
 
   virtual int do_process(TokenizeContext &ctx,
                          const char *ch,

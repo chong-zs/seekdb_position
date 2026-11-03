@@ -39,11 +39,16 @@ public:
       english_analyzer_(),
       doc_(),
       token_stream_(nullptr),
+      token_alloc_(nullptr),
       is_inited_(false)
   {}
   ~ObBEngFTParser() { reset(); }
 
   int init(ObFTParserParam *param);
+  // Rebind the parser (analyzer pipeline kept initialized) to a new document.
+  int reuse(ObFTParserParam *param);
+  // Release per-document resources so that the parser can go back to the pool.
+  void release();
   void reset();
   virtual int get_next_token(
       const char *&word,
@@ -62,6 +67,9 @@ private:
   share::ObEnglishTextAnalyzer english_analyzer_;
   common::ObDatum doc_;
   share::ObITokenStream *token_stream_;
+  // allocator (owned by the caller of segment()) that token copies are
+  // allocated from, so token lifetime is independent of the pooled parser
+  common::ObIAllocator *token_alloc_;
   bool is_inited_;
 
   DISALLOW_COPY_AND_ASSIGN(ObBEngFTParser);

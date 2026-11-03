@@ -304,9 +304,29 @@ int ObIKArbitrator::prepare(TokenizeContext &ctx)
 
   int cal_bucket_num = MAX(ctx.fulltext_len() / 100, 10);
   cal_bucket_num = MIN(cal_bucket_num, 100);
-  if (OB_FAIL(chains_.create(cal_bucket_num, ObMemAttr("IK ARBITRATE")))) {
+  if (chains_inited_) {
+    // Reuse across batches of one document: the previous batch's chains have
+    // already been consumed by output_result(), so it is safe to free them now.
+    if (OB_FAIL(chains_.reuse())) {
+      LOG_WARN("Failed to reuse arbitrator chains", K(ret));
+    } else {
+      alloc_.reuse();
+    }
+  } else if (OB_FAIL(chains_.create(cal_bucket_num, ObMemAttr("IK ARBITRATE")))) {
+  } else {
+    chains_inited_ = true;
   }
   return ret;
+}
+
+void ObIKArbitrator::destroy_for_reuse()
+{
+  // Keep the hash buckets and arena pages allocated: freeing them per document
+  // would cause a malloc/mmap cycle and fresh page faults on every segment().
+  if (chains_inited_) {
+    chains_.reuse();
+    alloc_.reuse();
+  }
 }
 
 ObIKArbitrator::ObIKArbitrator() : alloc_(lib::ObMemAttr("IK Arbitrator")) {}

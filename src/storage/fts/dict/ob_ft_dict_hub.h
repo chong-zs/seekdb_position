@@ -17,9 +17,14 @@
 #ifndef _OCEANBASE_STORAGE_FTS_DICT_OB_FT_DICT_HUB_H_
 #define _OCEANBASE_STORAGE_FTS_DICT_OB_FT_DICT_HUB_H_
 
+#include <atomic>
+
+#include "lib/allocator/page_arena.h"
 #include "lib/charset/ob_charset.h"
-#include "lib/lock/ob_bucket_lock.h"
+#include "lib/lock/ob_mutex.h"
+#include "storage/fts/dict/ob_ft_cache_container.h"
 #include "storage/fts/dict/ob_ft_dict_def.h"
+#include "storage/fts/dict/ob_ft_range_dict.h"
 
 namespace oceanbase
 {
@@ -27,6 +32,8 @@ namespace storage
 {
 // typedef uint64_t ObFTTableID;
 // typedef ObFTTableID ObFTDictTableID;
+
+class ObIFTDict;
 
 class ObFTDictInfo
 {
@@ -96,7 +103,7 @@ class ObFTCacheRangeContainer;
 class ObFTDictHub
 {
 public:
-  ObFTDictHub() : is_inited_(false), dict_map_(), rw_dict_lock_() {}
+  ObFTDictHub() : is_inited_(false), dict_map_(), rw_dict_lock_(), shared_dict_lock_(), shared_dicts_() {}
   ~ObFTDictHub() {}
 
   int init();
@@ -107,17 +114,40 @@ public:
 
   int load_cache(const ObFTDictDesc &desc, ObFTCacheRangeContainer &container);
 
+  // Get a process-wide shared read-only dictionary for the given dict desc.
+  // The dictionary (including its kv-cache handles) is built once on the first
+  // call and then returned lock-free to every caller. Builtin IK dictionaries
+  // are immutable, so sharing them across parsers/threads is safe and avoids
+  // rebuilding range-dict wrappers on every segment() call.
+  int get_shared_dict(const ObFTDictDesc &desc, const ObIFTDict *&dict);
+
 private:
   int get_dict_info(const ObFTDictInfoKey &key, ObFTDictInfo &info);
 
   int put_dict_info(const ObFTDictInfoKey &key, const ObFTDictInfo &info);
 
+  int build_shared_dict_locked(const ObFTDictDesc &desc, const int64_t idx);
+
+  void destroy_shared_dicts();
+
+private:
+  struct SharedDictEntry
+  {
+    SharedDictEntry() : alloc_(nullptr), container_(nullptr), dict_(nullptr) {}
+    ObArenaAllocator *alloc_;
+    ObFTCacheRangeContainer *container_;
+    std::atomic<ObFTRangeDict *> dict_;
+  };
 
 private:
   bool is_inited_;
   // holds info of dict
   hash::ObHashMap<ObFTDictInfoKey, ObFTDictInfo> dict_map_;
   ObBucketLock rw_dict_lock_;
+  lib::ObMutex shared_dict_lock_;
+  // indexed by (static_cast<int64_t>(ObFTDictType) - 1), for DICT_IK_MAIN..DICT_IK_STOP
+  static constexpr int64_t SHARED_DICT_CNT = 3;
+  SharedDictEntry shared_dicts_[SHARED_DICT_CNT];
 };
 
 } //  namespace storage

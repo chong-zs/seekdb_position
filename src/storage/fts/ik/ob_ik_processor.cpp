@@ -47,13 +47,13 @@ int ObIIKProcessor::process(TokenizeContext &ctx)
 }
 
 TokenizeContext::TokenizeContext(ObCollationType coll_type,
-                                 ObIAllocator &allocator,
+                                 ObIAllocator &list_alloc,
                                  const char *fulltext,
                                  int64_t fulltext_len,
                                  bool is_smart)
     : coll_type_(coll_type), fulltext_(fulltext), fulltext_len_(fulltext_len), cursor_(0),
-      next_char_len_(0), handle_size_(0), is_smart_(is_smart), token_list_(allocator),
-      result_list_(allocator)
+      next_char_len_(0), handle_size_(0), is_smart_(is_smart), token_list_(list_alloc),
+      result_list_(list_alloc)
 {
 }
 
@@ -64,6 +64,24 @@ int TokenizeContext::init()
   if (OB_ISNULL(fulltext_) || fulltext_len_ <= 0) {
     ret = OB_INVALID_ARGUMENT;
   } else if (OB_FAIL(prepare_next_char())) {
+  }
+  return ret;
+}
+
+int TokenizeContext::reinit(const char *fulltext, const int64_t fulltext_len)
+{
+  int ret = OB_SUCCESS;
+  if (OB_ISNULL(fulltext) || fulltext_len <= 0) {
+    ret = OB_INVALID_ARGUMENT;
+  } else {
+    fulltext_ = fulltext;
+    fulltext_len_ = fulltext_len;
+    cursor_ = 0;
+    next_char_len_ = 0;
+    handle_size_ = 0;
+    reset_resource();
+    if (OB_FAIL(prepare_next_char())) {
+    }
   }
   return ret;
 }
