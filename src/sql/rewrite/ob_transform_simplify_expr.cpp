@@ -21,6 +21,7 @@
 #include "sql/optimizer/ob_optimizer_util.h"
 #include "sql/resolver/expr/ob_shared_expr_resolver.h"
 #include "sql/engine/ob_physical_plan.h"
+#include "common/number/ob_number_v2.h"
 
 using namespace oceanbase::sql;
 
@@ -730,21 +731,49 @@ int ObTransformSimplifyExpr::remove_dummy_exprs(ObDMLStmt *stmt, bool &trans_hap
   return ret;
 }
 
-static bool is_int_const_value(const ObRawExpr *expr, const int64_t expected)
+// Resolve the integer value of a constant operand. Literals may be stored as
+// auto-parameterized question marks, in which case the raw ObObj only carries
+// the parameter index, so the real value must be read from the parameter store.
+int ObTransformSimplifyExpr::get_int_const_value(const ObRawExpr *expr,
+                                                 int64_t &value,
+                                                 bool &is_int_const,
+                                                 bool &from_param)
 {
-  bool bret = false;
+  int ret = OB_SUCCESS;
+  is_int_const = false;
+  from_param = false;
+  value = 0;
   const ObRawExpr *cur = expr;
-  while (OB_NOT_NULL(cur) && T_FUN_SYS_CAST == cur->get_expr_type() && 1 == cur->get_param_count()) {
+  while (OB_NOT_NULL(cur) && T_FUN_SYS_CAST == cur->get_expr_type()
+         && 1 == cur->get_param_count()) {
     cur = cur->get_param_expr(0);
   }
   if (OB_NOT_NULL(cur) && cur->is_const_raw_expr()) {
-    // The integer literal may use an internal compact representation whose
-    // ObObjType is none of integer/number/decimal-int; get_int() is still the
-    // authoritative accessor for these small integer literals.
-    const ObObj &value = static_cast<const ObConstRawExpr *>(cur)->get_value();
-    bret = (value.get_int() == expected);
+    ObObj obj_value;
+    bool need_check = false;
+    const ParamStore *params = NULL;
+    if (OB_NOT_NULL(ctx_) && OB_NOT_NULL(ctx_->exec_ctx_)
+        && OB_NOT_NULL(ctx_->exec_ctx_->get_physical_plan_ctx())) {
+      params = &ctx_->exec_ctx_->get_physical_plan_ctx()->get_param_store();
+    }
+    if (OB_FAIL(ObSQLUtils::calc_const_expr(cur, params, obj_value, need_check))) {
+    } else if (obj_value.is_integer_type()) {
+      value = obj_value.get_int();
+      is_int_const = true;
+    } else if (obj_value.is_number()) {
+      number::ObNumber num;
+      int64_t int_value = 0;
+      if (OB_FAIL(obj_value.get_number(num))) {
+      } else if (num.is_valid_int64(int_value)) {
+        value = int_value;
+        is_int_const = true;
+      }
+    }
+    if (OB_SUCC(ret)) {
+      from_param = (T_QUESTIONMARK == cur->get_expr_type());
+    }
   }
-  return bret;
+  return ret;
 }
 
 int ObTransformSimplifyExpr::simplify_arith_identity(ObDMLStmt *stmt, bool &trans_happened)
@@ -784,55 +813,57 @@ int ObTransformSimplifyExpr::simplify_arith_identity_in_expr(ObRawExpr *&expr, b
       }
     }
     if (OB_SUCC(ret)
-        && (T_OP_ADD == op_type || T_OP_MINUS == op_type
-            || T_OP_MUL == op_type || T_OP_DIV == op_type)
+        && (T_OP_ADD == op_type || T_OP_MINUS == op_type || T_OP_MUL == op_type)
         && 2 == expr->get_param_count()) {
       ObRawExpr *left = expr->get_param_expr(0);
       ObRawExpr *right = expr->get_param_expr(1);
       ObRawExpr *keep = NULL;
-      if (OB_NOT_NULL(left) && OB_NOT_NULL(right)) {
-        ObString rt_name = "n/a";
-        int64_t r_obj_type = -1;
-        int64_t r_obj_int = -999;
-        bool r_is_cr = right->is_const_raw_expr();
-        if (r_is_cr) {
-          const ObObj &rv = static_cast<const ObConstRawExpr *>(right)->get_value();
-          r_obj_type = static_cast<int64_t>(rv.get_type());
-          r_obj_int = rv.get_int();
-        }
-        LOG_ERROR("ARITH_DBG3", K(op_type), "lt", left->get_expr_type(),
-            "rt", right->get_expr_type(), "rc", r_is_cr,
-            "rvt", r_obj_type, "rvi", r_obj_int,
-            "r0", is_int_const_value(right, 0), "r1", is_int_const_value(right, 1));
-      }
+      bool folded_from_param = false;
       if (OB_ISNULL(left) || OB_ISNULL(right)) {
         ret = OB_ERR_UNEXPECTED;
-      } else if (T_OP_ADD == op_type) {
-        if (is_int_const_value(right, 0)) {
-          keep = left;
-        } else if (is_int_const_value(left, 0)) {
-          keep = right;
+      } else {
+        int64_t left_value = 0;
+        int64_t right_value = 0;
+        bool left_is_int = false;
+        bool right_is_int = false;
+        bool left_from_param = false;
+        bool right_from_param = false;
+        if (OB_FAIL(get_int_const_value(left, left_value, left_is_int, left_from_param))) {
+        } else if (OB_FAIL(get_int_const_value(right, right_value, right_is_int, right_from_param))) {
+        } else if (T_OP_ADD == op_type) {
+          if (right_is_int && 0 == right_value) {
+            keep = left;
+            folded_from_param = right_from_param;
+          } else if (left_is_int && 0 == left_value) {
+            keep = right;
+            folded_from_param = left_from_param;
+          }
+        } else if (T_OP_MINUS == op_type) {
+          if (right_is_int && 0 == right_value) {
+            keep = left;
+            folded_from_param = right_from_param;
+          }
+        } else if (T_OP_MUL == op_type) {
+          if (right_is_int && 1 == right_value) {
+            keep = left;
+            folded_from_param = right_from_param;
+          } else if (left_is_int && 1 == left_value) {
+            keep = right;
+            folded_from_param = left_from_param;
+          }
         }
-      } else if (T_OP_MINUS == op_type) {
-        if (is_int_const_value(right, 0)) {
-          keep = left;
-        }
-      } else if (T_OP_MUL == op_type) {
-        if (is_int_const_value(right, 1)) {
-          keep = left;
-        } else if (is_int_const_value(left, 1)) {
-          keep = right;
-        }
-      } else if (is_int_const_value(right, 1)) { // T_OP_DIV
-        keep = left;
       }
       if (OB_SUCC(ret) && OB_NOT_NULL(keep) && keep != expr) {
         const ObRawExprResType &keep_type = keep->get_result_type();
-        const ObRawExprResType &expr_type = expr->get_result_type();
         if (keep_type.is_numeric_type()
             && !keep->has_flag(CNT_SUB_QUERY)) {
           expr = keep;
           trans_happened = true;
+          if (folded_from_param && OB_NOT_NULL(ctx_) && OB_NOT_NULL(ctx_->phy_plan_)) {
+            // The identity only holds for the current parameter value; the folded
+            // plan must not be reused once the parameter takes another value.
+            ctx_->phy_plan_->get_phy_plan_hint().plan_cache_policy_ = OB_USE_PLAN_CACHE_NONE;
+          }
         }
       }
     }
