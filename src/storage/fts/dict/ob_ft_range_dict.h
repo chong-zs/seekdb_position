@@ -99,9 +99,14 @@ private:
 
   int find_first_char_range(const ObString &single_word, ObIFTDict *&dict) const;
 
+  // binary search over the (sorted) range boundaries; falls back to a linear
+  // scan when the ranges turned out to be unsorted
+  int find_first_char_range_sorted(const ObString &single_word, ObIFTDict *&dict) const;
+
 private:
   static constexpr int DEFAULT_KEY_PER_RANGE = 50000; // by estimated
   bool is_inited_;
+  bool ranges_sorted_ = false;
   ObFTDictDesc desc_;
   ObArenaAllocator range_alloc_;
   ObVector<ObFTRange, ObArenaAllocator> range_dicts_;

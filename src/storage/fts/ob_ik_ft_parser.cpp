@@ -165,9 +165,11 @@ int ObIKFTParser::process_one_char(TokenizeContext &ctx,
                                    const ObFTCharUtil::CharType type)
 {
   int ret = OB_SUCCESS;
-  // proces by char with all segmenters
+  // proces by char with all segmenters; the current char/type are already
+  // known here, so call do_process directly instead of letting every
+  // processor re-fetch them from the context (8 redundant calls per char)
   for (int64_t i = 0; OB_SUCC(ret) && i < segmenter_cnt_; ++i) {
-    if (OB_FAIL(segmenters_[i]->process(ctx))) {
+    if (OB_FAIL(segmenters_[i]->do_process(ctx, ch, char_len, type))) {
     }
   }
   return ret;

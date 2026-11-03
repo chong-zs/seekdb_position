@@ -307,6 +307,17 @@ int ObFTRangeDict::init()
     ret = OB_INIT_TWICE;
   } else {
     if (OB_FAIL(build_dict_from_cache(*range_container_))) {
+    } else {
+      // ranges are filled in dictionary order; verify so that the hot
+      // find_first_char_range can binary-search instead of scanning
+      ranges_sorted_ = true;
+      for (int64_t i = 1; ranges_sorted_ && i < range_dicts_.size(); ++i) {
+        if (ObCharset::strcmp(ObCollationType::CS_TYPE_UTF8MB4_BIN,
+                              range_dicts_[i - 1].start_.get_word(),
+                              range_dicts_[i].start_.get_word()) > 0) {
+          ranges_sorted_ = false;
+        }
+      }
     }
     is_inited_ = true;
   }
@@ -381,23 +392,57 @@ int ObFTRangeDict::match_with_hit(const ObString &single_word,
 int ObFTRangeDict::find_first_char_range(const ObString &single_word, ObIFTDict *&dict) const
 {
   int ret = OB_SUCCESS;
-  bool found = false;
-  for (int i = 0; OB_SUCC(ret) && !found && i < range_dicts_.size(); ++i) {
-    if (ObCharset::strcmp(ObCollationType::CS_TYPE_UTF8MB4_BIN,
-                          range_dicts_[i].start_.get_word(),
-                          single_word)
+  if (ranges_sorted_ && range_dicts_.size() > 2) {
+    ret = find_first_char_range_sorted(single_word, dict);
+  } else {
+    bool found = false;
+    for (int i = 0; OB_SUCC(ret) && !found && i < range_dicts_.size(); ++i) {
+      if (ObCharset::strcmp(ObCollationType::CS_TYPE_UTF8MB4_BIN,
+                            range_dicts_[i].start_.get_word(),
+                            single_word)
             <= 0
-        && ObCharset::strcmp(ObCollationType::CS_TYPE_UTF8MB4_BIN,
-                             range_dicts_[i].end_.get_word(),
-                             single_word)
-               >= 0) {
-      dict = range_dicts_[i].dict_;
-      found = true;
+          && ObCharset::strcmp(ObCollationType::CS_TYPE_UTF8MB4_BIN,
+                               range_dicts_[i].end_.get_word(),
+                               single_word)
+                 >= 0) {
+        dict = range_dicts_[i].dict_;
+        found = true;
+      }
+    }
+    if (!found) {
+      // not found, dis match
+      ret = OB_ENTRY_NOT_EXIST;
     }
   }
-  if (!found) {
+  return ret;
+}
+
+int ObFTRangeDict::find_first_char_range_sorted(const ObString &single_word, ObIFTDict *&dict) const
+{
+  int ret = OB_SUCCESS;
+  // find the first range whose end_ >= single_word; ranges are sorted and
+  // non-overlapping, so that range is the only candidate
+  int64_t lo = 0;
+  int64_t hi = range_dicts_.size() - 1;
+  while (lo < hi) {
+    const int64_t mid = lo + (hi - lo) / 2;
+    if (ObCharset::strcmp(ObCollationType::CS_TYPE_UTF8MB4_BIN,
+                          range_dicts_[mid].end_.get_word(),
+                          single_word)
+        >= 0) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  if (ObCharset::strcmp(ObCollationType::CS_TYPE_UTF8MB4_BIN,
+                        range_dicts_[lo].start_.get_word(),
+                        single_word)
+      > 0) {
     // not found, dis match
     ret = OB_ENTRY_NOT_EXIST;
+  } else {
+    dict = range_dicts_[lo].dict_;
   }
   return ret;
 }
