@@ -17,8 +17,11 @@
 #ifndef OCEANBASE_STORAGE_DICT_OB_GEN_DIC_LOADER_H_
 #define OCEANBASE_STORAGE_DICT_OB_GEN_DIC_LOADER_H_
 
+#include <atomic>
+
 #include "lib/lock/ob_tc_rwlock.h"
 #include "data_plane/fts/dict/ob_dic_loader.h"
+#include "data_plane/fts/ob_fts_literal.h"
 #include "data_plane/fts/ob_fts_parser_name.h"
 
 namespace oceanbase
@@ -74,9 +77,27 @@ public:
                      const ObCharsetType charset,
                      ObDicLoaderHandle &loader_handle);
 
+  // Process-wide "dictionary already loaded" flag. Once a builtin dictionary
+  // is loaded (ObDicLoader::is_load_ never goes back to false), callers on the
+  // tokenize hot path can skip the loader-map lookup (which takes a write
+  // lock) and the transactional check entirely.
+  bool is_dict_loaded(const ObString &parser_name, const ObCharsetType charset) const
+  {
+    return charset == ObCharsetType::CHARSET_UTF8MB4
+        && 0 == parser_name.case_compare(ObFTSLiteral::PARSER_NAME_IK)
+        && ik_utf8mb4_loaded_.load(std::memory_order_acquire);
+  }
+  void mark_dict_loaded(const ObString &parser_name, const ObCharsetType charset)
+  {
+    if (charset == ObCharsetType::CHARSET_UTF8MB4
+        && 0 == parser_name.case_compare(ObFTSLiteral::PARSER_NAME_IK)) {
+      ik_utf8mb4_loaded_.store(true, std::memory_order_release);
+    }
+  }
+
 private:
   ObGenDicLoader()
-      : is_inited_(false), lock_(), dic_loader_map_() { }
+      : is_inited_(false), lock_(), dic_loader_map_(), ik_utf8mb4_loaded_(false) { }
   ~ObGenDicLoader() { dic_loader_map_.destroy(); }
   int gen_dic_loader(const ObGenDicLoaderKey &dic_loader_key,
                      ObDicLoader *&dic_loader);
@@ -85,6 +106,7 @@ private:
   bool is_inited_;
   common::TCRWLock lock_;
   hash::ObHashMap<ObGenDicLoaderKey, ObDicLoader*> dic_loader_map_;
+  std::atomic<bool> ik_utf8mb4_loaded_;
   DISALLOW_COPY_AND_ASSIGN(ObGenDicLoader);
 };
 } //end storage

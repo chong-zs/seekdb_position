@@ -50,6 +50,77 @@ ObExprTokenize::ObExprTokenize(common::ObIAllocator &alloc)
 
 ObExprTokenize::~ObExprTokenize() {}
 
+// Thread-local tokenize context: keeps an initialized ObFTParseHelper and a
+// reusable ObFTWordMap so that repeated tokenize() calls skip the per-call
+// helper init (json property parsing) and hash map create/destroy.
+namespace
+{
+struct TokenizeTls
+{
+  TokenizeTls()
+      : alloc_(nullptr), helper_(nullptr), token_map_(nullptr),
+        parser_name_(), properties_(), helper_inited_(false), in_use_(false)
+  {}
+  common::ObArenaAllocator *alloc_;
+  storage::ObFTParseHelper *helper_;
+  storage::ObFTWordMap *token_map_;
+  // helper configuration, deep-copied into alloc_
+  common::ObString parser_name_;
+  common::ObString properties_;
+  bool helper_inited_;
+  bool in_use_;
+};
+
+thread_local TokenizeTls t_tokenize_tls;
+
+// lazily allocate the thread-local context; returns false when the pooled
+// context is unusable (alloc failure or nested tokenize) and the caller must
+// fall back to the one-shot path
+bool acquire_tokenize_tls(TokenizeTls *&tls)
+{
+  using storage::ObFTWordMap;
+  bool acquired = false;
+  tls = &t_tokenize_tls;
+  if (OB_NOT_NULL(tls->alloc_) && !tls->in_use_) {
+    acquired = true;
+  } else if (OB_ISNULL(tls->alloc_)) {
+    common::ObArenaAllocator *alloc = nullptr;
+    storage::ObFTParseHelper *helper = nullptr;
+    storage::ObFTWordMap *token_map = nullptr;
+    // helper/token_map objects must NOT live in alloc_: alloc_ is reused after
+    // every tokenize() call and its pages get overwritten by per-call data.
+    if (OB_ISNULL(alloc = OB_NEW(common::ObArenaAllocator, lib::ObMemAttr("TokenizeTLS")))) {
+    } else if (OB_ISNULL(helper = OB_NEW(storage::ObFTParseHelper, lib::ObMemAttr("TokenizeTLS")))) {
+    } else if (OB_ISNULL(token_map = OB_NEW(storage::ObFTWordMap, lib::ObMemAttr("TokenizeTLS")))) {
+    } else {
+      tls->alloc_ = alloc;
+      tls->helper_ = helper;
+      tls->token_map_ = token_map;
+      tls->helper_inited_ = false;
+      tls->in_use_ = false;
+      acquired = true;
+    }
+    if (OB_ISNULL(tls->alloc_)) {
+      if (OB_NOT_NULL(helper)) { OB_DELETE(ObFTParseHelper, lib::ObMemAttr("TokenizeTLS"), helper); }
+      if (OB_NOT_NULL(token_map)) { OB_DELETE(ObFTWordMap, lib::ObMemAttr("TokenizeTLS"), token_map); }
+      if (OB_NOT_NULL(alloc)) { OB_DELETE(ObArenaAllocator, lib::ObMemAttr("TokenizeTLS"), alloc); }
+      acquired = false;
+    }
+  }
+  return acquired;
+}
+
+void release_tokenize_tls()
+{
+  TokenizeTls &tls = t_tokenize_tls;
+  if (OB_NOT_NULL(tls.alloc_)) {
+    // keep pages allocated: no page-fault cycle on the next tokenize()
+    tls.alloc_->reuse();
+  }
+  tls.in_use_ = false;
+}
+} // namespace
+
 int ObExprTokenize::eval_tokenize(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &expr_datum)
 {
   int ret = OB_SUCCESS;
@@ -59,12 +130,14 @@ int ObExprTokenize::eval_tokenize(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &e
 
   ObIJsonBase *json_result = nullptr;
   TokenizeParam param;
+  bool pooled_used = false;
 
   // check param num, which is checked in ObExprOperator::calc_result_typeN.
   if (OB_UNLIKELY(expr.arg_cnt_ < 1 || expr.arg_cnt_ > 3)) {
     ret = OB_INVALID_ARGUMENT;
   } else if (OB_FAIL(parse_param(expr, ctx, temp_allocator, param))) {
-  } else if (OB_FAIL(tokenize_fulltext(param, param.output_mode_, temp_allocator, json_result))) {
+  } else if (OB_FAIL(tokenize_fulltext(param, param.output_mode_, temp_allocator,
+                                       json_result, pooled_used))) {
   } else if (OB_FAIL(ObJsonExprHelper::pack_json_res(expr,
                                                      ctx,
                                                      temp_allocator,
@@ -72,52 +145,128 @@ int ObExprTokenize::eval_tokenize(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &e
                                                      expr_datum))) {
   }
 
+  if (pooled_used) {
+    // json result has been packed; per-call memory in the pooled arena can be
+    // reclaimed now (pages are kept by release_tokenize_tls)
+    release_tokenize_tls();
+  }
+
   return ret;
 }
 
 int ObExprTokenize::tokenize_fulltext(const TokenizeParam &param,
                                       TokenizeParam::OUTPUT_MODE mode,
-                                      ObIAllocator &allocator,
-                                      ObIJsonBase *&result)
+                                      common::ObIAllocator &allocator,
+                                      ObIJsonBase *&result,
+                                      bool &pooled_used)
 {
   int ret = OB_SUCCESS;
-  storage::ObFTParseHelper tokenize_helper;
   const int64_t ft_word_bkt_cnt = MIN(MAX(param.fulltext_.length() / 2, 2), 997);
   int64_t doc_len = 0;
-  storage::ObFTWordMap token_map;
-
-  ObArenaAllocator tmp_parse_alloc(ObMemAttr("Tmp buffer"));
 
   if (TokenizeParam::OUTPUT_MODE::DEFAULT != mode && TokenizeParam::OUTPUT_MODE::ALL != mode) {
     ret = OB_INVALID_ARGUMENT;
-  } else if (OB_FAIL(tokenize_helper.init(&allocator, param.parser_name_, param.properties_))) {
-  } else if (OB_FAIL(token_map.create(ft_word_bkt_cnt, common::ObMemAttr("FTWordMap")))) {
-  } else if (
-      (0 != param.fulltext_.length())
-      && OB_FAIL(tokenize_helper.segment(
-                     param.meta_,
-                     param.fulltext_.ptr(),
-                     param.fulltext_.length(),
-                     doc_len,
-                     token_map))) {
   } else {
-    switch (param.output_mode_) {
-    case TokenizeParam::OUTPUT_MODE::DEFAULT: {
-      if (OB_FAIL(tokenize_helper.make_token_array_json(token_map, result))) {
-      } else {
-        // pass
+    TokenizeTls *tls = nullptr;
+    if (acquire_tokenize_tls(tls)) {
+      // pooled path: re-init helper only when the parser configuration changed
+      if (!tls->helper_inited_
+          || tls->parser_name_ != param.parser_name_
+          || tls->properties_ != param.properties_) {
+        common::ObString name_copy;
+        common::ObString props_copy;
+        tls->helper_->reset();
+        tls->helper_inited_ = false;
+        if (OB_FAIL(ob_write_string(*tls->alloc_, param.parser_name_, name_copy))) {
+        } else if (OB_FAIL(ob_write_string(*tls->alloc_, param.properties_, props_copy))) {
+        } else if (OB_FAIL(tls->helper_->init(tls->alloc_, name_copy, props_copy))) {
+          LOG_WARN("Failed to init pooled tokenize helper", K(ret));
+        } else {
+          tls->parser_name_ = name_copy;
+          tls->properties_ = props_copy;
+          tls->helper_inited_ = true;
+        }
       }
-      break;
-    }
-    case TokenizeParam::OUTPUT_MODE::ALL: {
-      if (OB_FAIL(tokenize_helper.make_detail_json(token_map, doc_len, result))) {
-      } else {
-        // pass
+      if (OB_SUCC(ret)) {
+        if (OB_ISNULL(tls->token_map_)) {
+        } else if (!tls->token_map_->created()
+                   || ft_word_bkt_cnt != tls->token_map_->bucket_count()) {
+          // bucket count must match the one-shot path exactly: the output
+          // order of tokens depends on the hash-bucket layout
+          tls->token_map_->destroy();
+          if (OB_FAIL(tls->token_map_->create(ft_word_bkt_cnt, common::ObMemAttr("FTWordMap")))) {
+            LOG_WARN("Failed to create pooled token map", K(ret));
+          }
+        }
+        if (OB_SUCC(ret)) {
+          // clear leftovers of the previous call (segment() reuses the map as
+          // well, but an empty document skips segment() entirely)
+          if (OB_FAIL(tls->token_map_->reuse())) {
+            LOG_WARN("Failed to reuse pooled token map", K(ret));
+          }
+        }
       }
-      break;
-    }
-    default:
-      ret = OB_INVALID_ARGUMENT;
+      if (OB_SUCC(ret)) {
+        tls->in_use_ = true;
+        pooled_used = true;
+        if ((0 != param.fulltext_.length())
+            && OB_FAIL(tls->helper_->segment(
+                   param.meta_,
+                   param.fulltext_.ptr(),
+                   param.fulltext_.length(),
+                   doc_len,
+                   *tls->token_map_))) {
+        } else {
+          switch (param.output_mode_) {
+          case TokenizeParam::OUTPUT_MODE::DEFAULT: {
+            if (OB_FAIL(tls->helper_->make_token_array_json(*tls->token_map_, result))) {
+            }
+            break;
+          }
+          case TokenizeParam::OUTPUT_MODE::ALL: {
+            if (OB_FAIL(tls->helper_->make_detail_json(*tls->token_map_, doc_len, result))) {
+            }
+            break;
+          }
+          default:
+            ret = OB_INVALID_ARGUMENT;
+          }
+        }
+        if (OB_FAIL(ret)) {
+          // release immediately on failure; eval_tokenize only releases on success
+          release_tokenize_tls();
+          pooled_used = false;
+        }
+      }
+    } else {
+      // one-shot path: same behavior as before pooling
+      storage::ObFTParseHelper tokenize_helper;
+      storage::ObFTWordMap token_map;
+      if (OB_FAIL(tokenize_helper.init(&allocator, param.parser_name_, param.properties_))) {
+      } else if (OB_FAIL(token_map.create(ft_word_bkt_cnt, common::ObMemAttr("FTWordMap")))) {
+      } else if ((0 != param.fulltext_.length())
+                 && OB_FAIL(tokenize_helper.segment(
+                        param.meta_,
+                        param.fulltext_.ptr(),
+                        param.fulltext_.length(),
+                        doc_len,
+                        token_map))) {
+      } else {
+        switch (param.output_mode_) {
+        case TokenizeParam::OUTPUT_MODE::DEFAULT: {
+          if (OB_FAIL(tokenize_helper.make_token_array_json(token_map, result))) {
+          }
+          break;
+        }
+        case TokenizeParam::OUTPUT_MODE::ALL: {
+          if (OB_FAIL(tokenize_helper.make_detail_json(token_map, doc_len, result))) {
+          }
+          break;
+        }
+        default:
+          ret = OB_INVALID_ARGUMENT;
+        }
+      }
     }
   }
   return ret;
@@ -204,7 +353,7 @@ int ObExprTokenize::parse_param(const ObExpr &expr,
   ObString raw_parser_name = ObString::make_string(OB_DEFAULT_FULLTEXT_PARSER_NAME);
 
   ObEvalCtx::TempAllocGuard tmp_alloc_g(ctx);
-  
+
   MultimodeAlloctor temp_allocator(tmp_alloc_g.get_allocator());
 
   if (OB_UNLIKELY(expr.arg_cnt_ < 1 || expr.arg_cnt_ > 3)) {
@@ -313,6 +462,33 @@ int ObExprTokenize::parse_fulltext(const ObExpr &expr, ObEvalCtx &ctx, TokenizeP
   return ret;
 }
 
+// Thread-local single-slot cache for the parser inner name: tokenize() is
+// typically called repeatedly with the same literal parser name, and building
+// the inner name costs an allocation plus serialize each time.
+namespace
+{
+struct InnerNameTls
+{
+  InnerNameTls() : alloc_(nullptr), input_(), inner_() {}
+  common::ObArenaAllocator *alloc_;
+  common::ObString input_;
+  common::ObString inner_;
+};
+thread_local InnerNameTls t_inner_name_tls;
+
+// Cache for reform_parser_properties results, keyed by (parser name, input
+// properties).
+struct ReformTls
+{
+  ReformTls() : alloc_(nullptr), parser_name_(), input_(), output_() {}
+  common::ObArenaAllocator *alloc_;
+  common::ObString parser_name_;
+  common::ObString input_;
+  common::ObString output_;
+};
+thread_local ReformTls t_reform_tls;
+} // namespace
+
 int ObExprTokenize::parse_parser_name(const ObExpr &expr, ObEvalCtx &ctx, TokenizeParam &param)
 {
   int ret = OB_SUCCESS;
@@ -333,7 +509,40 @@ int ObExprTokenize::parse_parser_name(const ObExpr &expr, ObEvalCtx &ctx, Tokeni
 
   if (OB_FAIL(ret)) {
     // already logged
-  } else if (OB_FAIL(construct_ft_parser_inner_name(raw_parser_name, param))) {
+  } else {
+    InnerNameTls &tls = t_inner_name_tls;
+    if (OB_NOT_NULL(tls.alloc_) && tls.input_ == raw_parser_name) {
+      param.parser_name_ = tls.inner_;
+    } else {
+      if (OB_FAIL(construct_ft_parser_inner_name(raw_parser_name, param))) {
+      } else if (OB_ISNULL(tls.alloc_)) {
+        common::ObString input_copy;
+        common::ObString inner_copy;
+        common::ObArenaAllocator *alloc = nullptr;
+        if (OB_ISNULL(alloc = OB_NEW(common::ObArenaAllocator, lib::ObMemAttr("TkInnerName")))) {
+          // cache is best-effort; keep going without it
+        } else if (OB_FAIL(ob_write_string(*alloc, raw_parser_name, input_copy))) {
+          OB_DELETE(ObArenaAllocator, lib::ObMemAttr("TkInnerName"), alloc);
+        } else if (OB_FAIL(ob_write_string(*alloc, param.parser_name_, inner_copy))) {
+          OB_DELETE(ObArenaAllocator, lib::ObMemAttr("TkInnerName"), alloc);
+        } else {
+          tls.alloc_ = alloc;
+          tls.input_ = input_copy;
+          tls.inner_ = inner_copy;
+        }
+      } else {
+        // cache exists but input changed: rewrite in place (arena keeps pages)
+        common::ObString input_copy;
+        common::ObString inner_copy;
+        tls.alloc_->reuse();
+        if (OB_FAIL(ob_write_string(*tls.alloc_, raw_parser_name, input_copy))) {
+        } else if (OB_FAIL(ob_write_string(*tls.alloc_, param.parser_name_, inner_copy))) {
+        } else {
+          tls.input_ = input_copy;
+          tls.inner_ = inner_copy;
+        }
+      }
+    }
   }
 
   return ret;
@@ -375,15 +584,58 @@ int ObExprTokenize::parse_parser_properties(const ObExpr &expr,
 int ObExprTokenize::TokenizeParam::reform_parser_properties(const ObString &properties)
 {
   int ret = OB_SUCCESS;
-  storage::ObFTParserJsonProps parser_properties;
+  // The reform result only depends on (parser_name_, input properties), so a
+  // thread-local single-slot cache skips the json init/parse/rebuild/print flow
+  // on repeated tokenize() calls with the same arguments. Note that an empty
+  // input is NOT an empty output: rebuild_props_for_ddl fills default configs.
+  ReformTls &tls = t_reform_tls;
+  if (OB_NOT_NULL(tls.alloc_) && tls.parser_name_ == parser_name_
+      && tls.input_ == properties) {
+    properties_ = tls.output_;
+  } else {
+    storage::ObFTParserJsonProps parser_properties;
 
-  if (OB_FAIL(parser_properties.init())) {
-  } else if (OB_FAIL(parser_properties.parse_from_valid_str(properties))) {
-    LOG_USER_ERROR(OB_INVALID_ARGUMENT, "parser properties invalid.");
-  } else if (OB_FAIL(parser_properties.rebuild_props_for_ddl(parser_name_,
-                                                             ObCollationType::CS_TYPE_UTF8MB4_BIN,
-                                                             true))) {
-  } else if (OB_FAIL(parser_properties.to_format_json(allocator_, properties_))) {
+    if (OB_FAIL(parser_properties.init())) {
+    } else if (OB_FAIL(parser_properties.parse_from_valid_str(properties))) {
+      LOG_USER_ERROR(OB_INVALID_ARGUMENT, "parser properties invalid.");
+    } else if (OB_FAIL(parser_properties.rebuild_props_for_ddl(parser_name_,
+                                                               ObCollationType::CS_TYPE_UTF8MB4_BIN,
+                                                               true))) {
+    } else if (OB_FAIL(parser_properties.to_format_json(allocator_, properties_))) {
+    }
+
+    if (OB_SUCC(ret)) {
+      common::ObString name_copy;
+      common::ObString input_copy;
+      common::ObString output_copy;
+      if (OB_ISNULL(tls.alloc_)) {
+        common::ObArenaAllocator *alloc = nullptr;
+        if (OB_ISNULL(alloc = OB_NEW(ObArenaAllocator, lib::ObMemAttr("TkReform")))) {
+          // cache is best-effort
+        } else if (OB_FAIL(ob_write_string(*alloc, parser_name_, name_copy))) {
+          OB_DELETE(ObArenaAllocator, lib::ObMemAttr("TkReform"), alloc);
+        } else if (OB_FAIL(ob_write_string(*alloc, properties, input_copy))) {
+          OB_DELETE(ObArenaAllocator, lib::ObMemAttr("TkReform"), alloc);
+        } else if (OB_FAIL(ob_write_string(*alloc, properties_, output_copy))) {
+          OB_DELETE(ObArenaAllocator, lib::ObMemAttr("TkReform"), alloc);
+        } else {
+          tls.alloc_ = alloc;
+          tls.parser_name_ = name_copy;
+          tls.input_ = input_copy;
+          tls.output_ = output_copy;
+        }
+      } else {
+        tls.alloc_->reuse();
+        if (OB_FAIL(ob_write_string(*tls.alloc_, parser_name_, name_copy))) {
+        } else if (OB_FAIL(ob_write_string(*tls.alloc_, properties, input_copy))) {
+        } else if (OB_FAIL(ob_write_string(*tls.alloc_, properties_, output_copy))) {
+        } else {
+          tls.parser_name_ = name_copy;
+          tls.input_ = input_copy;
+          tls.output_ = output_copy;
+        }
+      }
+    }
   }
 
   return ret;
@@ -393,17 +645,25 @@ int ObExprTokenize::TokenizeParam::try_load_dictionary_for_ik()
 {
   int ret = OB_SUCCESS;
   bool need_to_load_dic = false;
-  storage::ObDicLoaderHandle dic_loader_handle;
-  if (OB_FAIL(share::ObFtsIndexBuilderUtil::check_need_to_load_dic(
+  const ObCharsetType charset_type = ObCharset::charset_type_by_coll(meta_.get_collation_type());
+  if (storage::ObGenDicLoader::get_instance().is_dict_loaded(
+          ObString::make_string(storage::ObFTSLiteral::PARSER_NAME_IK), charset_type)) {
+    // fast path: the builtin dictionary has already been loaded in this
+    // process; skip the loader-map lookup (write lock) and trans check
+  } else if (OB_FAIL(share::ObFtsIndexBuilderUtil::check_need_to_load_dic(
           parser_name_, need_to_load_dic))) {
   } else if (need_to_load_dic) {
+    storage::ObDicLoaderHandle dic_loader_handle;
     if (OB_FAIL(storage::ObGenDicLoader::get_instance().get_dic_loader(
                     ObString::make_string(storage::ObFTSLiteral::PARSER_NAME_IK), // currently only ik, use parser_name_ without version suffix
-                    ObCharset::charset_type_by_coll(meta_.get_collation_type()),
+                    charset_type,
                     dic_loader_handle))) {
     } else if (OB_UNLIKELY(!dic_loader_handle.is_valid())) {
       ret = OB_ERR_UNEXPECTED;
     } else if (OB_FAIL(dic_loader_handle.get_loader()->try_load_dictionary_in_trans())) {
+    } else {
+      storage::ObGenDicLoader::get_instance().mark_dict_loaded(
+          ObString::make_string(storage::ObFTSLiteral::PARSER_NAME_IK), charset_type);
     }
   }
   return ret;
